@@ -225,7 +225,7 @@ Or use **AWS End User Messaging Social**: link a WhatsApp Business Account, then
 | `services/src/adapters/` | AWS adapters, plus in-memory ones for tests and local dev |
 | `services/policies/` | Cedar policies for supply allocation |
 | `infra/` | The CDK stack and its tests |
-| `seed/` | [FAKE] shelters, blanket depots and meal points |
+| `services/src/seed.ts` | [FAKE] shelters, blanket depots and meal points |
 
 ## Not built yet
 
