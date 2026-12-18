@@ -15,9 +15,9 @@ import {
 import { ZONE_PRECISION } from '../../lib/geo.js';
 import { log } from '../../lib/log.js';
 import type { VehicleType } from '../../lib/food.js';
-import { planAcrossShards, shardKey, type ShardTake } from '../../lib/shards.js';
+import { planAcrossShards, shardKey, splitIntoShards, type ShardTake } from '../../lib/shards.js';
 import type { SupplyItem } from '../../lib/match.js';
-import { ACTIVE_STATES, TERMINAL_STATES, type TicketState } from '../../lib/states.js';
+import { ACTIVE_STATES, ON_RUN_STATES, TERMINAL_STATES, type TicketState } from '../../lib/states.js';
 import type { ChatSession, CreateResult, ReportRecord, Repo, Ticket, TicketEvent, TransitionArgs, Volunteer } from '../../core/ports.js';
 
 type TxItem = NonNullable<TransactWriteCommandInput['TransactItems']>[number];
@@ -333,6 +333,20 @@ export class DynamoRepo implements Repo {
       cond += ' AND version = :ver';
       u.values[':ver'] = a.expectedVersion;
     }
+    // Release in the same commit, so a failure can never leave a volunteer holding a finished ticket.
+    // A transaction has no conditional no-op, so read first (strongly consistent) and release only those
+    // still holding this ticket; the condition stays, and a holder cannot claim another ticket meanwhile.
+    const claims = new Set(a.claimVolunteers ?? []);
+    const holders = (
+      await Promise.all(
+        [...new Set(a.releaseVolunteers ?? [])]
+          .filter((v) => !claims.has(v))
+          .map(async (v) => {
+            const r = await this.doc.send(new GetCommand({ TableName: this.t.volunteers, Key: { volunteerId: v }, ConsistentRead: true, ProjectionExpression: 'activeTicketId' }));
+            return r.Item?.activeTicketId === a.ticketId ? v : undefined;
+          }),
+      )
+    ).filter((v): v is string => v !== undefined);
     const items: TxItem[] = [
       {
         Update: {
@@ -356,6 +370,17 @@ export class DynamoRepo implements Repo {
           },
         }),
       ),
+      ...holders.map(
+        (v): TxItem => ({
+          Update: {
+            TableName: this.t.volunteers,
+            Key: { volunteerId: v },
+            UpdateExpression: 'REMOVE activeTicketId',
+            ConditionExpression: 'activeTicketId = :t', // ownership: never clear another ticket's claim
+            ExpressionAttributeValues: { ':t': a.ticketId },
+          },
+        }),
+      ),
       this.eventPut({ ...a.event, ticketId: a.ticketId, fromState, toState: a.to, timestamp: a.nowMs }, baseVersion + 1),
     ];
     try {
@@ -364,24 +389,6 @@ export class DynamoRepo implements Repo {
       if (isCondFail(e)) return undefined;
       throw e;
     }
-    // Releases are conditional no-ops if the volunteer has already moved on, so they run after the commit.
-    await Promise.all(
-      (a.releaseVolunteers ?? []).map((v) =>
-        this.doc
-          .send(
-            new UpdateCommand({
-              TableName: this.t.volunteers,
-              Key: { volunteerId: v },
-              UpdateExpression: 'REMOVE activeTicketId',
-              ConditionExpression: 'activeTicketId = :t',
-              ExpressionAttributeValues: { ':t': a.ticketId },
-            }),
-          )
-          .catch((e) => {
-            if (!isCondFail(e)) throw e;
-          }),
-      ),
-    );
     return this.getTicket(a.ticketId);
   }
 
@@ -404,6 +411,25 @@ export class DynamoRepo implements Repo {
       return strip<Ticket>(r.Attributes);
     } catch (e) {
       if (isCondFail(e)) return undefined;
+      throw e;
+    }
+  }
+
+  async setTeamPosition(ticketId: string, volunteerId: string, lat: number, lng: number, nowMs: number, minGapMs: number) {
+    try {
+      await this.doc.send(
+        new UpdateCommand({
+          TableName: this.t.tickets,
+          Key: { pk: ticketId },
+          UpdateExpression: 'SET teamPosition = :p',
+          ConditionExpression: `contains(#team, :v) AND #s IN (${ON_RUN_STATES.map((_, i) => `:s${i}`).join(', ')}) AND (attribute_not_exists(teamPosition) OR teamPosition.#at <= :cut)`,
+          ExpressionAttributeNames: { '#team': 'team', '#s': 'status', '#at': 'at' },
+          ExpressionAttributeValues: { ':p': { lat, lng, at: nowMs, by: volunteerId }, ':v': volunteerId, ':cut': nowMs - minGapMs, ...Object.fromEntries(ON_RUN_STATES.map((s, i) => [`:s${i}`, s])) },
+        }),
+      );
+      return true;
+    } catch (e) {
+      if (isCondFail(e)) return false;
       throw e;
     }
   }
@@ -436,6 +462,41 @@ export class DynamoRepo implements Repo {
         }),
     );
     return now === undefined ? items : items.filter((i) => i.available > 0);
+  }
+
+  async getSupply(itemId: string) {
+    const r = await this.doc.send(new GetCommand({ TableName: this.t.supply, Key: { pk: itemId }, ConsistentRead: true }));
+    const i = strip<SupplyItem>(r.Item);
+    if (!i?.type) return undefined; // hold and shard rows are not supply items
+    if (i.shards) i.available = (await this.shardCounts(i.itemId, i.shards)).reduce((a, b) => a + b, 0);
+    return i;
+  }
+
+  async setSupplyStock(itemId: string, available: number, active: boolean, nowMs: number) {
+    const cfg = await this.doc.send(new GetCommand({ TableName: this.t.supply, Key: { pk: itemId }, ProjectionExpression: 'shards' }));
+    const n = cfg.Item?.shards as number | undefined; // configuration, not stock (see holdSupply)
+    const parent: TxItem = {
+      Update: {
+        TableName: this.t.supply,
+        Key: { pk: itemId },
+        UpdateExpression: n ? 'SET lastConfirmed = :now, active = :a' : 'SET available = :n, lastConfirmed = :now, active = :a',
+        ConditionExpression: 'attribute_exists(#type)', // a real supply item, never a hold or shard row
+        ExpressionAttributeNames: { '#type': 'type' },
+        ExpressionAttributeValues: { ':now': nowMs, ':a': active, ...(n ? {} : { ':n': available }) },
+      },
+    };
+    const shards: TxItem[] = n
+      ? splitIntoShards(available, n).map((q, k) => ({
+          Update: { TableName: this.t.supply, Key: { pk: shardKey(itemId, k) }, UpdateExpression: 'SET available = :q', ExpressionAttributeValues: { ':q': q } },
+        }))
+      : [];
+    try {
+      await this.doc.send(new TransactWriteCommand({ TransactItems: [parent, ...shards] }));
+      return true;
+    } catch (e) {
+      if (isCondFail(e)) return false;
+      throw e;
+    }
   }
 
   private async shardCounts(itemId: string, n: number): Promise<number[]> {

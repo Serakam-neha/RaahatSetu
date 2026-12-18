@@ -20,6 +20,7 @@ import { DynamoRepo, type Tables } from '../../src/adapters/aws/dynamoRepo.js';
 import { makeMemoryDeps, ManualClock, type MemoryDeps } from '../../src/adapters/memory/deps.js';
 import type { Principal } from '../../src/core/auth.js';
 import type { Repo, Ticket } from '../../src/core/ports.js';
+import type { TicketState } from '../../src/lib/states.js';
 import { route } from '../../src/core/router.js';
 import { geohash, ZONE_PRECISION } from '../../src/lib/geo.js';
 import { seedSupplyRows, seedVolunteers } from '../../src/seed.js';
@@ -52,9 +53,6 @@ function tableDefsFromStack(): Record<keyof Tables, Omit<CreateTableCommandInput
     webOrigins: ['http://localhost:5173'],
     handoffCodeDigits: 6,
     acceptWaitMinutes: 15,
-    foodMaxMinutes: 240,
-    foodHotMinC: 60,
-    foodColdMaxC: 5,
     createGuardrail: false,
   });
   const res = (Template.fromStack(stack).toJSON() as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }> }).Resources;
@@ -158,13 +156,25 @@ describe.skipIf(!available)('DynamoRepo on DynamoDB Local', () => {
   });
 
   it('food runs: byDonor lists only that donor, and dedupe never merges a report into a food run', async () => {
-    const food = { packaging: 'BULK_VESSELS' as const, portions: 20, cookedAt: ist(14), temperatureC: 65, safeUntil: ist(18), pickupName: 'x', donorId: 'donor-a' };
+    const food = { packaging: 'BULK_VESSELS' as const, portions: 20, readyAt: ist(14), safeUntil: ist(17), pickupName: 'x', donorId: 'donor-a' };
     const mine = [ticket({ createdAt: ist(14) + 1, food, donorId: 'donor-a' }), ticket({ createdAt: ist(14) + 2, food, donorId: 'donor-a' })];
     const theirs = ticket({ createdAt: ist(14) + 3, food: { ...food, donorId: 'donor-b' }, donorId: 'donor-b' });
     for (const t of [...mine, theirs]) expect(await repo.createFoodRun(t, ev(t))).toBe(true);
     expect(await repo.createFoodRun(mine[0]!, ev(mine[0]!))).toBe(false); // never twice
     expect((await repo.listDonorListings('donor-a', 10)).map((t) => t.ticketId)).toEqual([mine[1]!.ticketId, mine[0]!.ticketId]);
     expect(await repo.findOpenTicketsInCells([mine[0]!.geohash7])).toEqual([]);
+
+    // A booking: Food ready and the expiry timer race; exactly one wins.
+    const booking = ticket({ createdAt: ist(14) + 4, status: 'booked', food, donorId: 'donor-a' });
+    expect(await repo.createFoodRun(booking, ev(booking))).toBe(true);
+    const at = ist(15);
+    const ready = { ticketId: booking.ticketId, from: ['booked' as const], expectedVersion: 0, to: 'received' as const, event: { actorRole: 'donor' as const, actorPseudoId: 'p', reasonCode: 'FOOD_READY' }, nowMs: at };
+    const expire = { ticketId: booking.ticketId, from: ['booked' as const], to: 'closed_by_coordinator' as const, set: { closeReason: 'BOOKING_EXPIRED', lat: 23.38, lng: 85.29, geohash7: 'tun2x0e' }, event: { actorRole: 'system' as const, actorPseudoId: 'system', reasonCode: 'BOOKING_EXPIRED' }, nowMs: at };
+    const won = await Promise.all([repo.transition(ready), repo.transition(expire)]);
+    expect(won.filter(Boolean)).toHaveLength(1);
+    const after = (await repo.getTicket(booking.ticketId))!;
+    expect(['received', 'closed_by_coordinator']).toContain(after.status);
+    if (after.status === 'closed_by_coordinator') expect(after).toMatchObject({ lat: 23.38, lng: 85.29, geohash7: 'tun2x0e' }); // expiry keeps only the coarse spot
   });
 
   it('buddy pairing is one transaction, single use, and invites stay out of the volunteer list', async () => {
@@ -255,6 +265,31 @@ describe.skipIf(!available)('DynamoRepo on DynamoDB Local', () => {
     expect((await repo.getTicket(u.ticketId))!.status).toBe('matching');
   });
 
+  it('releases volunteers in the same commit as the ticket change, and never clears another ticket\'s claim', async () => {
+    const t = ticket({ status: 'matching' });
+    const u = ticket({ status: 'matching' });
+    for (const x of [t, u]) await repo.createTicketWithLocks(x, [], 0, ev(x));
+    await repo.registerVolunteer({ volunteerId: 'rel-a', displayName: '[FAKE] A', approved: true, verified: false, kind: 'volunteer' });
+    await repo.registerVolunteer({ volunteerId: 'rel-b', displayName: '[FAKE] B', approved: true, verified: false, kind: 'volunteer' });
+    const go = (id: string, from: TicketState, to: TicketState, more: Record<string, unknown>) =>
+      repo.transition({ ticketId: id, from: [from], to, event: { actorRole: 'system', actorPseudoId: 'system', reasonCode: to }, nowMs: ist(14), ...more });
+    expect(await go(t.ticketId, 'matching', 'assigned', { claimVolunteers: ['rel-a'] })).toBeDefined();
+    expect(await go(u.ticketId, 'matching', 'assigned', { claimVolunteers: ['rel-b'] })).toBeDefined();
+
+    // A ticket change that fails releases nobody.
+    expect(await go(t.ticketId, 'matching', 'closed_by_coordinator', { releaseVolunteers: ['rel-a'] })).toBeUndefined();
+    expect((await repo.getVolunteer('rel-a'))!.activeTicketId).toBe(t.ticketId);
+
+    // Close t, naming both: only t's holder is freed; rel-b keeps u (ownership).
+    expect(await go(t.ticketId, 'assigned', 'closed_by_coordinator', { releaseVolunteers: ['rel-a', 'rel-b', 'rel-missing'] })).toBeDefined();
+    expect((await repo.getVolunteer('rel-a'))!.activeTicketId).toBeUndefined();
+    expect((await repo.getVolunteer('rel-b'))!.activeTicketId).toBe(u.ticketId);
+    // rel-a is free for a new run at once.
+    const w = ticket({ status: 'matching' });
+    await repo.createTicketWithLocks(w, [], 0, ev(w));
+    expect(await go(w.ticketId, 'matching', 'assigned', { claimVolunteers: ['rel-a'] })).toBeDefined();
+  });
+
   it('the sparse open-tickets index: geo queries find open tickets, and a closed ticket drops out', async () => {
     const t = ticket({ status: 'matching' });
     await repo.createTicketWithLocks(t, [], 0, ev(t));
@@ -333,6 +368,37 @@ describe.skipIf(!available)('DynamoRepo on DynamoDB Local', () => {
     expect((await repo.getVolunteer('vol-fake-asha'))!.activeTicketId).toBeUndefined();
     expect((await repo.listEvents(reportId)).map((e) => e.toState)).toEqual(expect.arrayContaining(['received', 'assigned', 'declined']));
   }, 60_000);
+
+  it('team position: only a team member on a run, at most every minGap, never bumps the version', async () => {
+    const t = ticket({ status: 'en_route', team: ['vol-a', 'vol-b'] });
+    await repo.createTicketWithLocks(t, [], 0, ev(t));
+    expect(await repo.setTeamPosition(t.ticketId, 'vol-a', 23.35, 85.31, ist(14), 10_000)).toBe(true);
+    expect(await repo.setTeamPosition(t.ticketId, 'vol-b', 23.36, 85.31, ist(14) + 5_000, 10_000)).toBe(false); // too soon
+    expect(await repo.setTeamPosition(t.ticketId, 'vol-b', 23.36, 85.31, ist(14) + 10_000, 10_000)).toBe(true);
+    expect(await repo.setTeamPosition(t.ticketId, 'vol-x', 23.36, 85.31, ist(15), 10_000)).toBe(false); // not on the team
+    const got = (await repo.getTicket(t.ticketId))!;
+    expect(got.teamPosition).toEqual({ lat: 23.36, lng: 85.31, at: ist(14) + 10_000, by: 'vol-b' });
+    expect(got.version).toBe(t.version);
+    const done = ticket({ status: 'helped', team: ['vol-a'] });
+    await repo.createTicketWithLocks(done, [], 0, ev(done));
+    expect(await repo.setTeamPosition(done.ticketId, 'vol-a', 23.35, 85.31, ist(14), 10_000)).toBe(false); // not on a run
+  });
+
+  it('stock counts: set free beds across shards in one transaction; never on a hold row or a missing item', async () => {
+    const BIG = 'shelter-fake-big';
+    expect(await repo.setSupplyStock(BIG, 23, true, ist(15))).toBe(true);
+    expect(await repo.getSupply(BIG)).toMatchObject({ available: 23, active: true, lastConfirmed: ist(15) });
+    expect(await repo.setSupplyStock('shelter-fake-03', 5, false, ist(15))).toBe(true);
+    expect(await repo.getSupply('shelter-fake-03')).toMatchObject({ available: 5, active: false });
+    expect(await repo.holdSupply('shelter-fake-02', 'stock-hold', 1, 9e15)).toBe(true);
+    expect(await repo.setSupplyStock('HOLD#stock-hold', 4, true, ist(15))).toBe(false); // not a supply item
+    expect(await repo.getSupply('HOLD#stock-hold')).toBeUndefined();
+    expect(await repo.setSupplyStock('no-such-item', 4, true, ist(15))).toBe(false);
+    // Put the seed back for any later test.
+    await repo.releaseHold('stock-hold');
+    expect(await repo.setSupplyStock(BIG, 60, true, ist(14))).toBe(true);
+    expect(await repo.setSupplyStock('shelter-fake-03', 2, true, ist(14))).toBe(true);
+  });
 });
 
 describe.runIf(!available)('DynamoDB Local not running', () => {

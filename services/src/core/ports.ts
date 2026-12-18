@@ -1,4 +1,4 @@
-import type { FoodDetails, FoodLimits, VehicleType } from '../lib/food.js';
+import type { FoodDetails, VehicleType } from '../lib/food.js';
 import type { Confidence } from '../lib/freshness.js';
 import type { StoredCode } from '../lib/handoffCode.js';
 import type { SupplyItem, SupplyType } from '../lib/match.js';
@@ -55,6 +55,8 @@ export interface Ticket {
   supplyHold?: SupplyHoldRef;
   firstAcceptorId?: string;
   team?: string[];
+  /** The team's last position on a run, from the volunteer's phone. Coordinators only; scrubbed at close. */
+  teamPosition?: { lat: number; lng: number; at: number; by: string };
   /** Wave dispatch: the last wave sent, and who has been pinged (never shown to volunteers). */
   wave?: number;
   notifiedIds?: string[];
@@ -133,8 +135,9 @@ export interface ChatSession {
   childConcern?: boolean;
   /** Donors: what the voice note said, and the saved pickup point it matched. */
   voice?: VoiceDraft & { pickupName?: string; pickupLat?: number; pickupLng?: number };
-  temperatureC?: number;
   lastTicketId?: string;
+  /** Donors: a booking waiting for its tray photo (the photo marks it ready). */
+  bookedId?: string;
   updatedAt: number;
 }
 
@@ -204,6 +207,18 @@ export interface Repo {
 
   /** Supply items in these geohash-4 zones. With `dispatchableAt`, only active, in-stock, still-safe items. */
   listSupplyInZones(zones: string[], opts?: { dispatchableAt?: number }): Promise<SupplyItem[]>;
+  /** One supply item (sharded stock summed), or undefined. */
+  getSupply(itemId: string): Promise<SupplyItem | undefined>;
+  /**
+   * A team member's position while on a run. No version bump (it is not a status change, and must
+   * never make a state change fail). False when not on the team, not on a run, or sent within minGapMs.
+   */
+  setTeamPosition(ticketId: string, volunteerId: string, lat: number, lng: number, nowMs: number, minGapMs: number): Promise<boolean>;
+  /**
+   * A caretaker's or coordinator's count: set free stock (spread over shards in one transaction) and
+   * mark it confirmed now. Runs already holding stock keep their hold. False if the item does not exist.
+   */
+  setSupplyStock(itemId: string, available: number, active: boolean, nowMs: number): Promise<boolean>;
   /** Decrement available by quantity (condition available >= quantity) and create the hold record. Idempotent per ticket. */
   holdSupply(itemId: string, ticketId: string, quantity: number, expiresAt: number): Promise<boolean>;
   /** Return held quantity to stock. Idempotent: no-op if there is no hold. */
@@ -308,7 +323,8 @@ export interface Notifier {
 /** One-off timers (EventBridge Scheduler on AWS). At-least-once: handlers must be idempotent. */
 export type TimerPayload =
   | { kind: 'wave'; ticketId: string; wave: number }
-  | { kind: 'no_movement'; ticketId: string; version: number };
+  | { kind: 'no_movement'; ticketId: string; version: number }
+  | { kind: 'booking_expiry'; ticketId: string };
 
 export interface Timers {
   /** Idempotent: setting a name that exists already is not an error. */
@@ -341,7 +357,7 @@ export interface Deps {
     handoffCodeDigits: number;
     maxUploadBytes: number;
     acceptWaitMs: number;
-    /** PLACEHOLDER food safety limits (config, not code): confirm with official guidance. */
-    food: FoodLimits;
+    /** The web app's origin, for links in WhatsApp replies. Empty: no link. */
+    webUrl: string;
   };
 }

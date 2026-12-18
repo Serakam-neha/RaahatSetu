@@ -46,10 +46,6 @@ export interface DispatchStackProps extends StackProps {
   handoffCodeDigits: number;
   acceptWaitMinutes: number;
   createGuardrail: boolean;
-  /** PLACEHOLDER food limits, kept in config until checked against official food safety guidance. */
-  foodMaxMinutes: number;
-  foodHotMinC: number;
-  foodColdMaxC: number;
   /** Optional coordinator email for P0 and P2 alerts (SNS email; never SMS). Confirm the subscription by email. */
   alertEmail?: string;
   /**
@@ -252,10 +248,6 @@ export class DispatchStack extends Stack {
         BUCKET: bucket.bucketName,
         HANDOFF_CODE_DIGITS: digitsParam.stringValue,
         ACCEPT_WAIT_MS: String(props.acceptWaitMinutes * 60_000),
-        // PLACEHOLDER food safety limits (cdk.json): confirm with official guidance before real use.
-        FOOD_MAX_MINUTES: String(props.foodMaxMinutes),
-        FOOD_HOT_MIN_C: String(props.foodHotMinC),
-        FOOD_COLD_MAX_C: String(props.foodColdMaxC),
       },
     };
     const fn = (id: string, file: string, handler: string, extra: Partial<lambda.FunctionProps> = {}) =>
@@ -292,12 +284,17 @@ export class DispatchStack extends Stack {
       });
     }
 
-    const matchFn = fn('MatchStep', 'steps.ts', 'match', { environment: { POLICY_STORE_ID: policyStore.attrPolicyStoreId } });
-    // BatchIsAuthorized has no IAM action of its own: it is authorized as IsAuthorized.
-    matchFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['verifiedpermissions:IsAuthorized'], resources: [policyStore.attrArn] }));
-    matchFn.addToRolePolicy(
-      new iam.PolicyStatement({ actions: ['geo-routes:CalculateRouteMatrix'], resources: [`arn:aws:geo-routes:${this.region}::provider/default`] }),
-    );
+    const matchFn = fn('MatchStep', 'steps.ts', 'match');
+    /** Ranking supply (core/rank.ts): Cedar decides, Amazon Location orders. Match, and food bookings that hold ahead. */
+    const canRank = (f: NodejsFunction) => {
+      f.addEnvironment('POLICY_STORE_ID', policyStore.attrPolicyStoreId);
+      // BatchIsAuthorized has no IAM action of its own: it is authorized as IsAuthorized.
+      f.addToRolePolicy(new iam.PolicyStatement({ actions: ['verifiedpermissions:IsAuthorized'], resources: [policyStore.attrArn] }));
+      f.addToRolePolicy(
+        new iam.PolicyStatement({ actions: ['geo-routes:CalculateRouteMatrix'], resources: [`arn:aws:geo-routes:${this.region}::provider/default`] }),
+      );
+    };
+    canRank(matchFn);
     const awaitFn = fn('AwaitAcceptStep', 'steps.ts', 'awaitAccept');
     const escalateFn = fn('EscalateStep', 'steps.ts', 'escalate');
 
@@ -329,15 +326,20 @@ export class DispatchStack extends Stack {
     tickets.grantReadWriteData(publicFn);
     events.grantWriteData(publicFn);
     tickets.grantReadWriteData(caretakerFn);
+    supply.grantReadWriteData(caretakerFn); // its own place's stock counts (checked in code)
     events.grantReadData(coordinatorFn);
     for (const f of [volunteerFn, caretakerFn, coordinatorFn, donorFn]) pepper.grantRead(f);
     // Donors: create their food runs, read their own listings (byDonor), register themselves.
     tickets.grantReadWriteData(donorFn);
+    supply.grantReadWriteData(donorFn); // a booking holds meal point space; Food ready and expiry release it
+    canRank(donorFn);
     events.grantWriteData(donorFn);
     volunteers.grantReadWriteData(donorFn);
 
     // Images: each function gets only the prefixes it needs. Nobody but blur ever reads raw/.
     publicFn.addToRolePolicy(s3Policy(['s3:PutObject', 's3:DeleteObject'], ['raw/'])); // presign upload, delete a duplicate's photo unread
+    publicFn.addToRolePolicy(s3Policy(['s3:DeleteObject'], ['blurred/'])); // a cancelled report's photo
+    supply.grantReadWriteData(publicFn); // a cancelled report releases its supply hold (never before a volunteer accepts)
     donorFn.addToRolePolicy(s3Policy(['s3:PutObject'], ['raw/'])); // presign the tray photo upload only: never reads it
     blurFn.addToRolePolicy(s3Policy(['s3:GetObject', 's3:DeleteObject'], ['raw/']));
     blurFn.addToRolePolicy(s3Policy(['s3:PutObject'], ['blurred/']));
@@ -468,13 +470,20 @@ export class DispatchStack extends Stack {
               generateSecretString: { secretStringTemplate: JSON.stringify({ accessToken: '', appSecret: '' }), generateStringKey: 'verifyToken', excludePunctuation: true, passwordLength: 40 },
             })
           : undefined;
+      // Groq (hosted open Whisper) for donor voice notes: the org SCP blocks Amazon Transcribe here.
+      // The apiKey is filled in by a person; until then voice notes get the "list on the website" reply.
+      const groqSecret = new secrets.Secret(this, 'GroqApiKeySecret', {
+        description: 'Groq API key for donor voice-note transcription: fill in apiKey',
+        generateSecretString: { secretStringTemplate: JSON.stringify({ apiKey: '' }), generateStringKey: 'unused', excludePunctuation: true },
+      });
+      new CfnOutput(this, 'GroqSecretName', { value: groqSecret.secretName });
       if (wa.mode === 'social') {
         waKey.grant(fromService('social-messaging.amazonaws.com'), 'kms:GenerateDataKey*', 'kms:Decrypt');
         inbound.addToResourcePolicy(new iam.PolicyStatement({ actions: ['sns:Publish'], principals: [fromService('social-messaging.amazonaws.com')], resources: [inbound.topicArn] }));
       }
 
       whatsappFn = fn('WhatsApp', 'whatsapp.ts', 'handler', {
-        timeout: Duration.seconds(90), // includes waiting for a ~15 s voice note to transcribe
+        timeout: Duration.seconds(90), // includes a voice note's transcription (Groq, up to 30 s)
         environment: {
           PEPPER_SECRET_ARN: pepper.secretArn,
           BEDROCK_MODEL_ID: modelParam.stringValue,
@@ -486,28 +495,26 @@ export class DispatchStack extends Stack {
           STATE_MACHINE_ARN: machine.stateMachineArn,
           P0_TOPIC_ARN: p0.topicArn,
           P2_TOPIC_ARN: p2.topicArn,
+          WEB_URL: amplifyOrigin, // donor sign-up link in replies
+          GROQ_SECRET_ARN: groqSecret.secretArn,
         },
       });
+      groqSecret.grantRead(whatsappFn);
       inbound.addSubscription(new snsSubs.LambdaSubscription(whatsappFn));
       tickets.grantReadWriteData(whatsappFn); // reports, food runs, chat sessions (CHAT#)
       events.grantWriteData(whatsappFn);
       volunteers.grantReadData(whatsappFn); // byPhone lookup and approval check only
+      supply.grantReadWriteData(whatsappFn); // a voice booking holds meal point space; the tray photo releases it
+      canRank(whatsappFn);
       pepper.grantRead(whatsappFn);
       machine.grantStartExecution(whatsappFn);
       p0.grantPublish(whatsappFn);
       p2.grantPublish(whatsappFn);
       grantBedrock(whatsappFn);
       key.grantEncryptDecrypt(whatsappFn);
-      // Media lands in raw/ (photos, read only by blur) and voice/; Transcribe reads voice/ and writes
-      // transcripts/ with this function's permissions. It never reads raw/.
-      whatsappFn.addToRolePolicy(s3Policy(['s3:PutObject', 's3:DeleteObject'], ['raw/', 'voice/', 'transcripts/']));
-      whatsappFn.addToRolePolicy(s3Policy(['s3:GetObject'], ['voice/', 'transcripts/']));
-      whatsappFn.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ['transcribe:StartTranscriptionJob', 'transcribe:GetTranscriptionJob', 'transcribe:DeleteTranscriptionJob'],
-          resources: [`arn:aws:transcribe:${this.region}:${this.account}:transcription-job/wa-*`],
-        }),
-      );
+      // Media lands in raw/ (photos, read only by blur) and voice/ (read here to send to Groq). It never reads raw/.
+      whatsappFn.addToRolePolicy(s3Policy(['s3:PutObject', 's3:DeleteObject'], ['raw/', 'voice/']));
+      whatsappFn.addToRolePolicy(s3Policy(['s3:GetObject'], ['voice/']));
       if (wa.mode === 'social') {
         const phoneArn = `arn:aws:social-messaging:${this.region}:${this.account}:phone-number-id/${wa.phoneNumberId.replace(/^phone-number-id-/, '')}`;
         whatsappFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['social-messaging:SendWhatsAppMessage', 'social-messaging:GetWhatsAppMessageMedia'], resources: [phoneArn] }));
@@ -549,13 +556,14 @@ export class DispatchStack extends Stack {
     for (const t of [tickets, volunteers, supply]) t.grantReadWriteData(timerFn);
     events.grantWriteData(timerFn);
     machine.grantStartExecution(timerFn); // a no-movement re-queue resumes the workflow at Match
+    timerFn.addToRolePolicy(s3Policy(['s3:DeleteObject'], ['raw/'])); // an expired food booking's tray photo, unread
     const schedulerRole = new iam.Role(this, 'TimerInvokeRole', {
       assumedBy: new iam.ServicePrincipal('scheduler.amazonaws.com', { conditions: { StringEquals: { 'aws:SourceAccount': this.account } } }),
       description: 'Lets EventBridge Scheduler invoke the timer Lambda, and nothing else',
     });
     schedulerRole.addToPolicy(new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [timerFnArn] }));
     // Only these functions set or clear timers. The timer Lambda itself never does.
-    for (const f of [awaitFn, volunteerFn]) {
+    for (const f of [awaitFn, volunteerFn, donorFn, ...(whatsappFn ? [whatsappFn] : [])]) { // donor, WhatsApp: a food booking's expiry timer
       f.addEnvironment('TIMER_GROUP', timerGroup.scheduleGroupName);
       f.addEnvironment('TIMER_TARGET_ARN', timerFnArn);
       f.addEnvironment('TIMER_ROLE_ARN', schedulerRole.roleArn);
@@ -613,7 +621,9 @@ export class DispatchStack extends Stack {
     const reports = api.root.addResource('reports');
     reports.addMethod('POST', pub);
     reports.addResource('upload').addMethod('POST', pub);
-    reports.addResource('{id}').addResource('status').addMethod('GET', pub);
+    const oneReport = reports.addResource('{id}');
+    oneReport.addResource('status').addMethod('GET', pub);
+    oneReport.addResource('cancel').addMethod('POST', pub); // the reporter's status token; before any volunteer accepts
     for (const [name, f] of [
       ['volunteer', volunteerFn],
       ['caretaker', caretakerFn],
@@ -674,6 +684,28 @@ export class DispatchStack extends Stack {
           overrideAction: { none: {} },
           statement: { managedRuleGroupStatement: { vendorName: 'AWS', name: 'AWSManagedRulesKnownBadInputsRuleSet' } },
           visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: 'wrd-bad-inputs', sampledRequestsEnabled: false },
+        },
+        {
+          // Meta posts from a few servers, so this is loose; a blocked delivery is retried by Meta, not lost.
+          // Forged posts are refused by the signature check in code; this caps how fast anyone can try.
+          name: 'webhook-rate-limit',
+          priority: 3,
+          action: { block: {} },
+          statement: {
+            rateBasedStatement: {
+              limit: 1000, // per 5 minutes per IP
+              aggregateKeyType: 'IP',
+              scopeDownStatement: {
+                byteMatchStatement: {
+                  fieldToMatch: { uriPath: {} },
+                  positionalConstraint: 'STARTS_WITH',
+                  searchString: '/v1/whatsapp/webhook',
+                  textTransformations: [{ priority: 0, type: 'NONE' }],
+                },
+              },
+            },
+          },
+          visibilityConfig: { cloudWatchMetricsEnabled: true, metricName: 'wrd-webhook-rate', sampledRequestsEnabled: false },
         },
       ],
     });

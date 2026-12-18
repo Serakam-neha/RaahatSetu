@@ -44,6 +44,7 @@ export async function uploadPresignedJpeg(upload: PresignedPostUpload, blob: Blo
 export type Group = 'volunteer' | 'coordinator' | 'caretaker' | 'donor';
 
 export type TicketState =
+  | 'booked'
   | 'received'
   | 'triaged'
   | 'matching'
@@ -126,8 +127,8 @@ export interface SupplyHoldRef {
 export interface FoodDetails {
   packaging: Packaging;
   portions: number;
-  cookedAt: number;
-  temperatureC: number;
+  /** When the food is (or will be) ready; the pickup window runs from here. */
+  readyAt: number;
   safeUntil: number;
   pickupName: string;
   donorId: string;
@@ -211,6 +212,8 @@ export interface CoordinatorTicketView {
   supplyHold?: SupplyHoldRef;
   firstAcceptorId?: string;
   team?: string[];
+  /** The team's last phone position on a run (coordinators only). `at` shows how fresh it is. */
+  teamPosition?: { lat: number; lng: number; at: number; by: string };
   wave?: number;
   notifiedIds?: string[];
   nightRun?: boolean;
@@ -230,6 +233,16 @@ export interface CoordinatorTicketView {
 export interface CoordinatorTicketDetail extends CoordinatorTicketView {
   blurredImageUrl: string | null;
   events: TicketEvent[];
+}
+
+/** A stock count as caretakers and coordinators edit it. No location. */
+export interface StockItem {
+  itemId: string;
+  type: SupplyType;
+  name: string;
+  available: number;
+  active?: boolean;
+  lastConfirmed: number;
 }
 
 export interface SupplyItem {
@@ -308,8 +321,8 @@ export interface CreateDonorListingRequest {
   listingId: string;
   packaging: Packaging;
   portions: number;
-  cookedAt: number;
-  temperatureC: number;
+  /** Set to book ahead (15 min to 24 h): nothing is dispatched until the donor marks it ready. */
+  readyAt?: number;
   pickupName: string;
   lat: number;
   lng: number;
@@ -321,6 +334,13 @@ export interface DonorListingItem {
   portions?: number;
   createdAt: number;
   state: ReporterState;
+  readyAt: number | null;
+  /** Booked ahead and not yet marked ready. */
+  booked: boolean;
+  /** Booked, and meal point space is held for it until its deadline. */
+  mealPointHeld: boolean;
+  /** Marked ready but its run has not started (normally for seconds): sending again is safe. */
+  retryReady: boolean;
   deliveredAt: number | null;
   message: string;
 }
@@ -405,6 +425,10 @@ export const requestReportUpload = (reportId: string) =>
 export const submitReport = (body: SubmitReportRequest) =>
   api<{ reportId: string }>('POST', '/reports', body, { auth: false });
 
+/** The reporter withdraws their own report, before any volunteer accepts. */
+export const cancelReport = (reportId: string, statusToken: string) =>
+  api<ReportStatusView>('POST', `/reports/${reportId}/cancel`, undefined, { auth: false, headers: { 'x-status-token': statusToken } });
+
 export const getReportStatus = (reportId: string, statusToken: string) =>
   api<ReportStatusView>('GET', `/reports/${reportId}/status`, undefined, { auth: false, headers: { 'x-status-token': statusToken } });
 
@@ -417,7 +441,10 @@ export const requestDonorListingUpload = (listingId: string) =>
   api<PresignUploadResponse>('POST', '/donor/listings/upload', { listingId });
 
 export const createDonorListing = (body: CreateDonorListingRequest) =>
-  api<{ listingId: string }>('POST', '/donor/listings', body);
+  api<{ listingId: string; readyAt?: number; nightPickup?: boolean; mealPointHeld?: boolean }>('POST', '/donor/listings', body);
+
+/** Booked listing: the tray photo is uploaded first, then this sends it out. Safe to repeat. */
+export const markDonorListingReady = (listingId: string) => api<{ listingId: string }>('POST', `/donor/listings/${listingId}/ready`);
 
 export const listDonorListings = () => api<DonorListingItem[]>('GET', '/donor/listings');
 
@@ -446,6 +473,10 @@ export const withdrawVolunteerTicket = (ticketId: string) =>
 export const progressVolunteerTicket = (ticketId: string, to: VolunteerProgressState) =>
   api<{ status: VolunteerProgressState }>('POST', `/volunteer/tickets/${ticketId}/progress`, { to });
 
+/** On a run only; the server keeps one fix at most every 10 s and deletes it when the run closes. */
+export const reportVolunteerPosition = (ticketId: string, lat: number, lng: number) =>
+  api<{ saved: boolean }>('POST', `/volunteer/tickets/${ticketId}/position`, { lat, lng });
+
 export const requestDropoffUpload = (ticketId: string) =>
   api<DropoffUploadResponse>('POST', `/volunteer/tickets/${ticketId}/dropoff-upload`);
 
@@ -456,6 +487,15 @@ export const listCaretakerIncoming = () => api<CaretakerIncomingItem[]>('GET', '
 
 export const issueCaretakerCode = (ticketId: string) =>
   api<CaretakerCodeResponse>('POST', `/caretaker/tickets/${ticketId}/code`);
+
+export const getCaretakerStock = () => api<StockItem[]>('GET', '/caretaker/stock');
+
+/** Free beds or meal point portions now, and open or closed tonight. Runs already holding stock keep it. */
+export const setCaretakerStock = (itemId: string, available: number, active: boolean) =>
+  api<StockItem>('POST', '/caretaker/stock', { itemId, available, active });
+
+export const setCoordinatorStock = (itemId: string, available: number, active: boolean) =>
+  api<StockItem>('POST', `/coordinator/supply/${encodeURIComponent(itemId)}/stock`, { available, active });
 
 export const listCoordinatorTickets = (bbox: string) =>
   api<CoordinatorTicketView[]>('GET', `/coordinator/tickets?bbox=${encodeURIComponent(bbox)}`);
@@ -513,11 +553,15 @@ export function findCitizenReport(reportId: string): CitizenReportEntry | undefi
 
 /** Human-readable messages for API error codes. */
 export const ERRORS: Record<string, string> = {
-  TOO_OLD: 'This food was cooked too long ago to be sent out.',
   INVALID_PHONE: 'Enter an Indian mobile number as +91 followed by 10 digits.',
   PHONE_ALREADY_SET: 'A different WhatsApp number is already linked. Ask a coordinator to change it.',
-  TEMPERATURE_UNSAFE: 'Hot food must be kept hot and cold food cold. This temperature is unsafe.',
-  COOKED_IN_FUTURE: 'Check the cooked time.',
+  INVALID_READY_AT: 'Pick a ready time between 15 minutes and 24 hours from now.',
+  NOT_BOOKED: 'This booking is already closed.',
+  INVALID_STOCK: 'Enter a whole number from 0 to 990.',
+  NOT_CANCELLABLE: 'A volunteer has already accepted this report, so it can no longer be cancelled here. In an emergency call 112.',
+  OTHERS_REPORTED: 'Other people reported this too, so it stays open. A coordinator will check it.',
+  SAFEGUARDING_NOT_CANCELLABLE: 'This report is with a coordinator and cannot be cancelled here. For a child in danger call 1098 or 112.',
+  NOT_YOUR_PLACE: 'You can only update your own shelter or meal point.',
   INVALID_LISTING: 'Please fill in every field.',
   VEHICLE_REQUIRED: 'Bulk vessels need a car or van. A coordinator records your vehicle.',
   NOT_APPROVED: 'A coordinator needs to approve your account before you can see any tickets.',

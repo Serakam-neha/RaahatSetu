@@ -21,6 +21,7 @@ import {
   errorText,
   getDonorMe,
   listDonorListings,
+  markDonorListingReady,
   registerDonor,
   requestDonorListingUpload,
   uploadPresignedJpeg,
@@ -249,8 +250,8 @@ export default function Donor() {
             )}
 
             <ListingForm
-              onSuccess={async () => {
-                setToast({ msg: 'Food listing posted! Matching a meal point now.', tone: 'success' });
+              onSuccess={async (msg) => {
+                setToast({ msg, tone: 'success' });
                 await listings.refresh();
               }}
               onError={(msg) => setToast({ msg, tone: 'error' })}
@@ -290,6 +291,20 @@ export default function Donor() {
                     <p className="nb-muted" style={{ margin: '6px 0 0' }}>
                       {new Date(l.createdAt).toLocaleTimeString()} · {l.message}
                     </p>
+                    {l.booked && l.readyAt && (
+                      <ReadyButton
+                        listingId={l.listingId}
+                        readyAt={l.readyAt}
+                        onDone={async () => {
+                          setToast({ msg: 'Sent out. Matching a meal point now.', tone: 'success' });
+                          await listings.refresh();
+                        }}
+                        onError={(msg) => setToast({ msg, tone: 'error' })}
+                      />
+                    )}
+                    {l.retryReady && (
+                      <RetryReady listingId={l.listingId} onDone={listings.refresh} onError={(msg) => setToast({ msg, tone: 'error' })} />
+                    )}
                     {l.deliveredAt && (
                       <p className="ok" style={{ margin: '6px 0 0', fontSize: 13 }}>
                         ✓ Delivered {new Date(l.deliveredAt).toLocaleTimeString()} · confirmed by meal point code
@@ -320,27 +335,18 @@ function ListingForm({
   onSuccess,
   onError,
 }: {
-  onSuccess: () => Promise<void>;
+  onSuccess: (msg: string) => Promise<void>;
   onError: (msg: string) => void;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [packaging, setPackaging] = useState<Packaging>('INDIVIDUAL_PACKS');
   const [portions, setPortions] = useState(25);
-  const [cooked, setCooked] = useState(() => new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16));
-  const [temp, setTemp] = useState(65);
+  const [later, setLater] = useState(false);
+  const [readyAt, setReadyAt] = useState(() => localInput(120));
   const [pickupName, setPickupName] = useState('');
   const [photo, setPhoto] = useState<{ file: File; url: string } | null>(null);
   const [where, setWhere] = useState<{ lat: number; lng: number } | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const cookedMs = new Date(cooked).getTime();
-  const minutesAgo = Number.isFinite(cookedMs) ? Math.floor((Date.now() - cookedMs) / 60_000) : 999;
-  const cookedInFuture = Number.isFinite(cookedMs) && cookedMs > Date.now() + 2 * 60_000;
-  const cookedSafe = !cookedInFuture && minutesAgo >= 0 && minutesAgo < 240;
-
-  const tempHot = Number.isFinite(temp) && temp >= 60 && temp <= 120;
-  const tempCold = Number.isFinite(temp) && temp <= 5 && temp >= -30;
-  const tempSafe = tempHot || tempCold;
 
   function locate() {
     if (!('geolocation' in navigator)) {
@@ -363,32 +369,31 @@ function ListingForm({
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!photo) return onError('Upload a photo of the packed trays with thermometer in shot.');
+    if (!later && !photo) return onError('Upload a photo of the packed trays.');
     if (!where) return onError('Set pickup GPS location first.');
-    if (!cookedSafe) return onError(cookedInFuture ? 'Cooked time cannot be in the future.' : 'Food must be cooked less than 240 minutes ago.');
-    if (!tempSafe) return onError('Food temperature must be >= 60°C (hot) or <= 5°C (chilled).');
     if (!pickupName.trim() || pickupName.length > 80) return onError('Enter a pickup venue name (max 80 characters).');
 
     setBusy(true);
     try {
       const listingId = crypto.randomUUID().toLowerCase();
-      const jpegBlob = await compressImageToJpeg(photo.file);
-      const { upload } = await requestDonorListingUpload(listingId);
-      await uploadPresignedJpeg(upload, jpegBlob);
-      await createDonorListing({
+      if (!later) await uploadTrayPhoto(listingId, photo!.file);
+      const res = await createDonorListing({
         listingId,
         packaging,
         portions,
-        cookedAt: cookedMs,
-        temperatureC: temp,
         pickupName: pickupName.trim(),
         lat: where.lat,
         lng: where.lng,
+        ...(later && { readyAt: new Date(readyAt).getTime() }),
       });
-      if (photo.url) URL.revokeObjectURL(photo.url);
+      if (photo?.url) URL.revokeObjectURL(photo.url);
       setPhoto(null);
       setPickupName('');
-      await onSuccess();
+      await onSuccess(
+        later
+          ? `Booked. When the food is packed, add the tray photo below and tap Food ready.${res.nightPickup ? ' This is a night pickup (10 PM to 6 AM): it needs two volunteers or a partner van, so book early.' : ''}`
+          : 'Food listing posted! Matching a meal point now.',
+      );
     } catch (err) {
       onError(errorText(err));
     } finally {
@@ -478,41 +483,28 @@ function ListingForm({
           </div>
         </div>
 
-        {/* Cooked Time + Validation */}
+        {/* Ready now or later (booking) */}
         <div>
-          <BrutalInput
-            label="Cooked time"
-            type="datetime-local"
-            value={cooked}
-            onChange={(e) => setCooked(e.target.value)}
-            required
-          />
-          <span className={`nb-pill ${cookedSafe ? 'nb-pill--emerald' : 'nb-pill--terracotta'}`}>
-            {cookedInFuture
-              ? 'Invalid: cooked in future'
-              : cookedSafe
-                ? `✓ ${minutesAgo} min ago (< 240 min limit)`
-                : `Too old: ${minutesAgo} min (>= 240 min)`}
-          </span>
-        </div>
-
-        {/* Temperature + Visual Safety Badges */}
-        <div>
-          <BrutalInput
-            label="Food temperature now (°C)"
-            type="number"
-            step="0.5"
-            min={-30}
-            max={120}
-            value={temp}
-            onChange={(e) => setTemp(Number(e.target.value))}
-            required
-          />
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-            <span className={`nb-pill ${tempHot ? 'nb-pill--emerald' : ''}`}>Hot Safe ≥ 60°C</span>
-            <span className={`nb-pill ${tempCold ? 'nb-pill--emerald' : ''}`}>Cold Safe ≤ 5°C</span>
-            {!tempSafe && <span className="nb-pill nb-pill--terracotta">⚠️ Danger Zone (6–59°C)</span>}
-          </div>
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontWeight: 800, fontSize: 14 }}>
+            <input type="checkbox" checked={later} onChange={(e) => setLater(e.target.checked)} />
+            Ready later (book a pickup)
+          </label>
+          {later && (
+            <BrutalInput
+              label="Ready at"
+              type="datetime-local"
+              value={readyAt}
+              min={localInput(15)}
+              max={localInput(24 * 60)}
+              onChange={(e) => setReadyAt(e.target.value)}
+              required
+            />
+          )}
+          <p className="nb-muted" style={{ margin: '6px 0 0', fontSize: 12 }}>
+            {later
+              ? 'Nothing is sent until you add the tray photo and tap Food ready.'
+              : 'The volunteer checks the food at pickup.'}
+          </p>
         </div>
 
         {/* Pickup Venue */}
@@ -528,10 +520,10 @@ function ListingForm({
         {/* Tray Photo Upload */}
         <div>
           <span className="nb-eyebrow" style={{ color: '#0D0D0D', display: 'block', marginBottom: 6 }}>
-            TRAY PHOTO WITH THERMOMETER
+            TRAY PHOTO{later ? ' (ADD WHEN READY)' : ''}
           </span>
           <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={onPhotoChange} hidden />
-          {photo && (
+          {photo && !later && (
             <img
               src={photo.url}
               alt="Packed food trays preview"
@@ -545,10 +537,12 @@ function ListingForm({
               }}
             />
           )}
-          <BrutalButton variant="secondary" fullWidth onClick={() => fileRef.current?.click()}>
-            <CameraIcon size={18} />
-            <span>{photo ? 'Retake tray photo' : 'Take / upload tray photo'}</span>
-          </BrutalButton>
+          {!later && (
+            <BrutalButton variant="secondary" fullWidth onClick={() => fileRef.current?.click()}>
+              <CameraIcon size={18} />
+              <span>{photo ? 'Retake tray photo' : 'Take / upload tray photo'}</span>
+            </BrutalButton>
+          )}
         </div>
 
         {/* GPS Location */}
@@ -565,10 +559,88 @@ function ListingForm({
           </div>
         </div>
 
-        <BrutalButton type="submit" variant="primary" fullWidth disabled={busy || !photo || !where} style={{ fontSize: 15 }}>
-          {busy ? 'Uploading & Listing…' : 'SUBMIT FOOD RESCUE →'}
+        <BrutalButton type="submit" variant="primary" fullWidth disabled={busy || (!later && !photo) || !where} style={{ fontSize: 15 }}>
+          {busy ? 'Uploading & Listing…' : later ? 'BOOK PICKUP →' : 'SUBMIT FOOD RESCUE →'}
         </BrutalButton>
       </form>
     </BrutalCard>
+  );
+}
+
+/** datetime-local value for now + minutes, in the device's time zone. */
+function localInput(minutes: number) {
+  const d = new Date(Date.now() + minutes * 60_000);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+async function uploadTrayPhoto(listingId: string, file: File) {
+  const jpegBlob = await compressImageToJpeg(file);
+  const { upload } = await requestDonorListingUpload(listingId);
+  await uploadPresignedJpeg(upload, jpegBlob);
+}
+
+/** A booked listing: once the food is packed, the tray photo sends it out. */
+function ReadyButton({
+  listingId,
+  readyAt,
+  onDone,
+  onError,
+}: {
+  listingId: string;
+  readyAt: number;
+  onDone: () => Promise<void>;
+  onError: (msg: string) => void;
+}) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function onPhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    setBusy(true);
+    try {
+      await uploadTrayPhoto(listingId, f);
+      await markDonorListingReady(listingId);
+      await onDone();
+    } catch (err) {
+      onError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div style={{ marginTop: 8 }}>
+      <p className="nb-muted" style={{ margin: '0 0 6px' }}>
+        Ready at {new Date(readyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+      </p>
+      <input ref={fileRef} type="file" accept="image/*" capture="environment" onChange={onPhoto} hidden aria-label="Photo of the packed trays" />
+      <BrutalButton variant="primary" fullWidth disabled={busy} onClick={() => fileRef.current?.click()}>
+        <CameraIcon size={18} />
+        <span>{busy ? 'Sending…' : 'Food ready: add tray photo'}</span>
+      </BrutalButton>
+    </div>
+  );
+}
+
+/** A listing that has not started its run yet (normally for seconds): sending again is safe. */
+function RetryReady({ listingId, onDone, onError }: { listingId: string; onDone: () => Promise<unknown>; onError: (msg: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  async function retry() {
+    setBusy(true);
+    try {
+      await markDonorListingReady(listingId);
+      await onDone();
+    } catch (err) {
+      onError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <BrutalButton variant="secondary" fullWidth disabled={busy} onClick={retry} style={{ marginTop: 8 }}>
+      {busy ? 'Sending…' : 'Not moving? Send again'}
+    </BrutalButton>
   );
 }

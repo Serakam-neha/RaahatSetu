@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import CoordinatorMap, { type Pin } from '../components/CoordinatorMap';
 import { VolunteerLoginModal } from '../components/LoginModal';
+import { StockEditor } from '../components/StockEditor';
 import {
   AlertTriangleIcon,
   BottomNav,
@@ -16,11 +17,8 @@ import {
   BrutalToast,
   DemoBanner,
   MapPinIcon,
-  MinusIcon,
   MobileShell,
   NavigationIcon,
-  PhoneCallIcon,
-  PlusIcon,
   TopBar,
   type BottomNavItem,
 } from '../components/ui';
@@ -31,6 +29,7 @@ import {
   getCoordinatorTicket,
   listCoordinatorQueue,
   listCoordinatorSupply,
+  setCoordinatorStock,
   listCoordinatorVolunteers,
   listCoordinatorTickets,
   listVolunteerTickets,
@@ -61,17 +60,18 @@ const CLOSE_REASONS: CoordinatorCloseReason[] = [
 ];
 
 const DEMO_SHELTER_PINS: Pin[] = [
-  { id: 'demo-sh-1', lat: 23.3977, lng: 85.3291, kind: 'shelter', title: 'Morabadi Shelter', subtitle: '6 Free Beds' },
-  { id: 'demo-sh-2', lat: 23.3195, lng: 85.3583, kind: 'shelter', title: 'Namkum Basera', subtitle: '4 Free Beds' },
-  { id: 'demo-bl-1', lat: 23.3617, lng: 85.3173, kind: 'blankets', title: 'Pickup: Blankets', subtitle: 'Main Road Depot (20)' },
+  // Volunteers cannot read live stock (coordinators only), so these are labelled samples with no counts.
+  { id: 'demo-sh-1', lat: 23.3977, lng: 85.3291, kind: 'shelter', title: '[FAKE] Morabadi Shelter', subtitle: 'Sample location' },
+  { id: 'demo-sh-2', lat: 23.3195, lng: 85.3583, kind: 'shelter', title: '[FAKE] Namkum Basera', subtitle: 'Sample location' },
+  { id: 'demo-bl-1', lat: 23.3617, lng: 85.3173, kind: 'blankets', title: '[FAKE] Blanket depot', subtitle: 'Sample location' },
 ];
 
-const DEMO_VOLUNTEERS = [
-  { id: 'dv-1', name: 'Rahul S.', status: 'Available', note: 'Verified • Scooter', phone: '+91 98765 00001' },
-  { id: 'dv-2', name: 'Priya M.', status: 'Available', note: 'Verified • Bike', phone: '+91 98765 00002' },
-  { id: 'dv-3', name: 'Vikram K.', status: 'Busy', note: 'On Delivery', phone: '+91 98765 00003' },
-  { id: 'dv-4', name: 'Nisha R.', status: 'Available', note: 'NGO Partner Van', phone: '+91 98765 00004' },
-];
+/** "40 s ago", "3 min ago": how fresh a team position is. */
+function ago(at: number) {
+  const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+  return s < 90 ? `${s} s ago` : `${Math.round(s / 60)} min ago`;
+}
+
 
 function resolveInitialTab(param: string | null): CoordTab {
   if (param === 'shelters' || param === 'volunteers' || param === 'supply') return 'shelters';
@@ -142,10 +142,15 @@ export default function Coordinator() {
     5_000,
     [isCoordinator],
   );
+  // Also on the map: names for the teams on their way.
   const coordVolunteers = usePoll(
-    () => (isCoordinator && tab === 'shelters' ? listCoordinatorVolunteers() : Promise.resolve<VolunteerRecord[]>([])),
-    10_000,
+    () => (isCoordinator ? listCoordinatorVolunteers() : Promise.resolve<VolunteerRecord[]>([])),
+    tab === 'shelters' ? 10_000 : 30_000,
     [isCoordinator, tab],
+  );
+  const volunteerName = useCallback(
+    (id: string) => coordVolunteers.data?.find((v) => v.volunteerId === id)?.displayName ?? `Volunteer ${id.slice(0, 6)}`,
+    [coordVolunteers.data],
   );
 
   // Volunteer fallback poll for Map tab when user is an approved volunteer (non-coordinator)
@@ -177,9 +182,6 @@ export default function Coordinator() {
   const [closeTarget, setCloseTarget] = useState<CoordinatorTicketView | null>(null);
   const [requeueTarget, setRequeueTarget] = useState<CoordinatorTicketView | null>(null);
 
-  // Local shelter inventory demo steppers (since GET /coordinator/supply is read-only)
-  const [localBedsDelta, setLocalBedsDelta] = useState(0);
-  const [localBlanketsDelta, setLocalBlanketsDelta] = useState(0);
 
   const mapPins = useMemo<Pin[]>(() => {
     if (isCoordinator) {
@@ -191,6 +193,17 @@ export default function Coordinator() {
         title: t.food ? `Pickup: ${t.food.portions} meals` : `Pickup: ${t.triage?.headcount ?? 1} person`,
         subtitle: `${t.status} • ${t.ageMinutes}m`,
       }));
+      // Teams on their way: the last phone fix of each run (coordinators only, deleted at close).
+      const teamPins: Pin[] = (coordTickets.data ?? [])
+        .filter((t) => t.teamPosition)
+        .map((t) => ({
+          id: t.ticketId,
+          lat: t.teamPosition!.lat,
+          lng: t.teamPosition!.lng,
+          kind: 'team',
+          title: `Team: ${volunteerName(t.teamPosition!.by)}`,
+          subtitle: `${t.status.replace('_', ' ')} • ${ago(t.teamPosition!.at)}`,
+        }));
       const sPins: Pin[] = (coordSupply.data ?? []).map((s) => ({
         id: `supply:${s.itemId}`,
         lat: s.lat,
@@ -199,7 +212,7 @@ export default function Coordinator() {
         title: s.name.replace('', ''),
         subtitle: `${s.available} ${s.type === 'shelter_bed' ? 'Free Beds' : 'avail'}`,
       }));
-      return [...tPins, ...sPins];
+      return [...tPins, ...teamPins, ...sPins];
     }
 
     const coarseVolPins: Pin[] = (volTickets.data ?? []).map((t) => {
@@ -214,7 +227,14 @@ export default function Coordinator() {
       };
     });
     return [...coarseVolPins, ...DEMO_SHELTER_PINS];
-  }, [isCoordinator, coordTickets.data, coordSupply.data, volTickets.data]);
+  }, [isCoordinator, coordTickets.data, coordSupply.data, volTickets.data, volunteerName]);
+
+  // Open reports weighted by how many people: where help is needed right now.
+  const [showHeat, setShowHeat] = useState(false);
+  const heat = useMemo(
+    () => (isCoordinator && showHeat ? (coordTickets.data ?? []).map((t) => ({ lat: t.lat, lng: t.lng, weight: t.food ? 1 : (t.triage?.headcount ?? 1) })) : undefined),
+    [isCoordinator, showHeat, coordTickets.data],
+  );
 
   const handlePinSelect = useCallback(
     (id: string) => {
@@ -286,12 +306,9 @@ export default function Coordinator() {
 
   const supplyList = coordSupply.data ?? [];
   const firstShelter = supplyList.find((s) => s.type === 'shelter_bed');
-  const firstBlanket = supplyList.find((s) => s.type === 'blanket_bundle');
-  const freeBedsCount = Math.max(0, (firstShelter?.available ?? 4) + localBedsDelta);
-  const blanketsCount = Math.max(0, (firstBlanket?.available ?? 18) + localBlanketsDelta);
 
-  const pickupCount = isCoordinator ? (coordTickets.data?.length ?? 0) : (volTickets.data?.length ?? 2);
-  const shelterCount = isCoordinator ? (coordSupply.data?.filter((s) => s.type === 'shelter_bed').length ?? 0) : 2;
+  const pickupCount = isCoordinator ? (coordTickets.data?.length ?? 0) : (volTickets.data?.length ?? 0);
+  const shelterCount = isCoordinator ? (coordSupply.data?.filter((s) => s.type === 'shelter_bed').length ?? 0) : 0;
 
   return (
     <MobileShell hasBottomNav>
@@ -331,7 +348,8 @@ export default function Coordinator() {
           <>
             <div style={{ position: 'relative' }}>
               <CoordinatorMap
-                pins={mapPins}
+                pins={showHeat ? mapPins.filter((p) => p.kind !== 'ticket') : mapPins}
+                heat={heat}
                 onSelect={handlePinSelect}
                 onViewport={onViewport}
                 recenterSignal={recenterSignal}
@@ -375,6 +393,25 @@ export default function Coordinator() {
                   <MapPinIcon size={18} />
                 </button>
               </div>
+
+              {isCoordinator && (
+                <div style={{ position: 'absolute', left: 10, top: 10, zIndex: 5, display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="nb-pill"
+                    aria-pressed={showHeat}
+                    onClick={() => setShowHeat((v) => !v)}
+                    style={{ background: showHeat ? '#C24833' : '#EDDBBB', color: showHeat ? '#FFFFFF' : '#0D0D0D', fontWeight: 800 }}
+                  >
+                    {showHeat ? 'Heatmap on' : 'Heatmap'}
+                  </button>
+                  {mapPins.some((p) => p.kind === 'team') && (
+                    <span className="nb-pill" style={{ background: '#2F5D8A', color: '#FFFFFF', fontWeight: 800 }}>
+                      ➤ {mapPins.filter((p) => p.kind === 'team').length} on the way
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {coordTickets.error && (
@@ -386,7 +423,7 @@ export default function Coordinator() {
             {/* Bottom Summary Card */}
             <BrutalCard style={{ padding: '13px 14px' }}>
               <div style={{ fontSize: 15.5, fontWeight: 800, marginBottom: 6 }}>
-                {pickupCount} Nearby Pickups • {shelterCount} Shelters
+                {pickupCount} Nearby Pickups{isCoordinator ? ` • ${shelterCount} Shelters` : ''}
               </div>
               <ul style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: 13, fontWeight: 600, color: '#0D0D0D' }}>
                 {isCoordinator && (coordTickets.data?.length ?? 0) > 0 ? (
@@ -397,8 +434,8 @@ export default function Coordinator() {
                   ))
                 ) : (
                   <>
-                    <li>Blanket Pickup: Main Road Depot (20 bundles)</li>
-                    <li>{firstShelter?.name.replace('', '') ?? 'Morabadi Night Shelter'}: {freeBedsCount} Free Beds</li>
+                    <li>{firstShelter ? `${firstShelter.name}: ${firstShelter.available} free` : 'Shelter pins on this map are samples ([FAKE])'}</li>
+                    <li>Your runs and their destinations are on the Tasks page</li>
                   </>
                 )}
               </ul>
@@ -419,81 +456,27 @@ export default function Coordinator() {
             {/* Top Card: SHELTER INVENTORY */}
             <BrutalCard style={{ padding: '14px' }}>
               <div className="nb-eyebrow" style={{ color: '#0D0D0D', marginBottom: 10 }}>
-                {firstShelter ? firstShelter.name.replace('', '').toUpperCase() : 'SHELTER #2 INVENTORY'}
+                SHELTER AND SUPPLY STOCK
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ border: '2px solid #0D0D0D', borderRadius: 10, padding: '8px 12px', background: '#EDDBBB' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <span style={{ fontSize: 15, fontWeight: 800 }}>Free Beds: {freeBedsCount}</span>
-                    <div className="nb-stepper-controls">
-                      <button
-                        type="button"
-                        className="nb-stepper-btn"
-                        aria-label="Decrease free beds"
-                        onClick={() => setLocalBedsDelta((d) => (freeBedsCount > 0 ? d - 1 : d))}
-                        style={{ width: 38, height: 38, minHeight: 38, background: 'var(--accent-pine)', color: '#FFFFFF' }}
-                      >
-                        <MinusIcon size={16} />
-                      </button>
-                      <button
-                        type="button"
-                        className="nb-stepper-btn"
-                        aria-label="Increase free beds"
-                        onClick={() => setLocalBedsDelta((d) => d + 1)}
-                        style={{ width: 38, height: 38, minHeight: 38, background: 'var(--accent-pine)', color: '#FFFFFF' }}
-                      >
-                        <PlusIcon size={16} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ border: '2px solid #0D0D0D', borderRadius: 10, padding: '8px 12px', background: '#EDDBBB' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <span style={{ fontSize: 15, fontWeight: 800 }}>Blankets: {blanketsCount}</span>
-                    <div className="nb-stepper-controls">
-                      <button
-                        type="button"
-                        className="nb-stepper-btn"
-                        aria-label="Decrease blankets"
-                        onClick={() => setLocalBlanketsDelta((d) => (blanketsCount > 0 ? d - 1 : d))}
-                        style={{ width: 38, height: 38, minHeight: 38, background: 'var(--accent-pine)', color: '#FFFFFF' }}
-                      >
-                        <MinusIcon size={16} />
-                      </button>
-                      <button
-                        type="button"
-                        className="nb-stepper-btn"
-                        aria-label="Increase blankets"
-                        onClick={() => setLocalBlanketsDelta((d) => d + 1)}
-                        style={{ width: 38, height: 38, minHeight: 38, background: 'var(--accent-pine)', color: '#FFFFFF' }}
-                      >
-                        <PlusIcon size={16} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <p className="nb-muted" style={{ margin: '8px 0 10px', fontSize: 12 }}>
-                {firstShelter
-                  ? `Last confirmed: ${new Date(firstShelter.lastConfirmed).toLocaleTimeString()} • Local demo preview`
-                  : 'Last updated: 14 mins ago • Local demo state'}
-              </p>
-
-              <BrutalButton
-                variant="primary"
-                fullWidth
-                onClick={() =>
-                  setToast({
-                    msg: 'Demo inventory preview updated locally (GET /coordinator/supply is read-only on backend).',
-                    tone: 'success',
-                  })
-                }
-              >
-                Update Shelter Inventory
-              </BrutalButton>
+              {isCoordinator ? (
+                supplyList.length > 0 ? (
+                  <StockEditor
+                    items={supplyList}
+                    save={async (id, n, open) => {
+                      await setCoordinatorStock(id, n, open);
+                      await coordSupply.refresh();
+                    }}
+                    onDone={(msg, tone) => setToast({ msg, tone })}
+                  />
+                ) : (
+                  <p className="nb-muted" style={{ margin: 0 }}>{coordSupply.error ?? 'No shelters, depots or meal points in this map area.'}</p>
+                )
+              ) : (
+                <p className="nb-muted" style={{ margin: 0, fontSize: 13 }}>
+                  Coordinators and shelter caretakers update stock here. Sign in to see the [FAKE] seed shelters.
+                </p>
+              )}
             </BrutalCard>
 
             {/* Bottom Card: REGISTERED VOLUNTEERS */}
@@ -511,39 +494,12 @@ export default function Coordinator() {
                 />
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {DEMO_VOLUNTEERS.map((v) => (
-                    <div
-                      key={v.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        border: '2px solid #0D0D0D',
-                        borderRadius: 10,
-                        padding: '10px 12px',
-                        background: '#EDDBBB',
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 800, fontSize: 14.5 }}>{v.name}</div>
-                        <div className="nb-muted" style={{ fontSize: 11.5 }}>{v.note}</div>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span className={`nb-pill ${v.status === 'Available' ? 'nb-pill--emerald' : 'nb-pill--terracotta'}`}>
-                          {v.status}
-                        </span>
-                        <a
-                          href={`tel:${v.phone.replace(/\s+/g, '')}`}
-                          aria-label={`Call ${v.name}`}
-                          className="nb-stepper-btn"
-                          style={{ width: 38, height: 38, minHeight: 38 }}
-                        >
-                          <PhoneCallIcon size={16} />
-                        </a>
-                      </div>
-                    </div>
-                  ))}
+                  <p className="nb-muted" style={{ margin: 0, fontSize: 13 }}>
+                    Coordinators see and approve volunteers, track teams on their way, and close reports.
+                  </p>
+                  <BrutalButton variant="pine" fullWidth onClick={() => setLoginOpen(true)}>
+                    Sign in as Coordinator
+                  </BrutalButton>
                 </div>
               )}
             </BrutalCard>
@@ -682,7 +638,7 @@ export default function Coordinator() {
                               onClick={() => setCloseTarget(t)}
                               style={{ minHeight: 40, fontSize: 13 }}
                             >
-                              Reject / Close
+                              Cancel / Close
                             </BrutalButton>
                           </div>
                         </div>
@@ -754,6 +710,11 @@ export default function Coordinator() {
             void coordTickets.refresh();
           }}
           onToast={(msg, tone) => setToast({ msg, tone })}
+          onCancelTicket={(t) => {
+            setDetailId(null);
+            setCloseTarget(t);
+          }}
+          volunteerName={volunteerName}
         />
       )}
 
@@ -844,7 +805,7 @@ function CoordinatorVolunteersList({
       await approveCoordinatorVolunteer(v.volunteerId, {
         approved: patch.approved ?? v.approved,
         verified: patch.verified ?? v.verified,
-        kind: (patch.kind ?? v.kind) === 'partner_vehicle' ? 'partner_vehicle' : 'volunteer',
+        kind: (patch.kind ?? v.kind) === 'partner_vehicle' ? 'partner_vehicle' : 'volunteer', // the server keeps a donor a donor
         vehicleType: patch.vehicleType ?? v.vehicleType ?? 'NONE',
       });
       await onRefresh();
@@ -860,9 +821,22 @@ function CoordinatorVolunteersList({
   if (!data) return <BrutalSkeleton height={120} />;
   if (data.length === 0) return <p className="nb-muted" style={{ margin: 0 }}>No registered volunteers yet.</p>;
 
+  // Waiting for approval first: a new donor or volunteer sees nothing until a coordinator approves them.
+  const pending = data.filter((v) => !v.approved);
+  const ordered = [...pending, ...data.filter((v) => v.approved)];
+  const donorsWaiting = pending.filter((v) => v.kind === 'donor').length;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {data.map((v) => {
+      {pending.length > 0 ? (
+        <div role="status" className="nb-pill nb-pill--sand" style={{ alignSelf: 'flex-start', fontWeight: 800 }}>
+          Waiting for approval: {donorsWaiting} {donorsWaiting === 1 ? 'food donor' : 'food donors'}, {pending.length - donorsWaiting}{' '}
+          {pending.length - donorsWaiting === 1 ? 'volunteer' : 'volunteers'}
+        </div>
+      ) : (
+        <p className="nb-muted" style={{ margin: 0, fontSize: 12.5 }}>No one is waiting for approval.</p>
+      )}
+      {ordered.map((v) => {
         const statusLabel = v.activeTicketId ? 'Busy' : v.approved ? 'Available' : 'Pending';
         const statusCls = v.activeTicketId ? 'nb-pill--terracotta' : v.approved ? 'nb-pill--emerald' : 'nb-pill--sand';
 
@@ -940,13 +914,17 @@ function CoordinatorVolunteersList({
 function TicketDetailModal({
   ticketId,
   onClose,
-  onChanged,
-  onToast,
+  onChanged: _onChanged,
+  onToast: _onToast,
+  onCancelTicket,
+  volunteerName,
 }: {
   ticketId: string;
   onClose: () => void;
   onChanged: () => void;
   onToast: (msg: string, tone: 'error' | 'success') => void;
+  onCancelTicket: (t: CoordinatorTicketView) => void;
+  volunteerName: (id: string) => string;
 }) {
   const { data: t, error } = usePoll<CoordinatorTicketDetail>(() => getCoordinatorTicket(ticketId), 5_000, [ticketId]);
 
@@ -986,25 +964,33 @@ function TicketDetailModal({
               <div><strong>Status:</strong> {t.status} {t.escalationReason ? `(${t.escalationReason})` : ''}</div>
               <div><strong>Coords:</strong> {t.lat.toFixed(5)}, {t.lng.toFixed(5)}</div>
               <div><strong>Headcount:</strong> {t.triage?.headcount ?? '—'} • <strong>Landmarks:</strong> {t.triage?.landmarks.join(', ') || '—'}</div>
-              {t.supplyHold && <div><strong>Supply Hold:</strong> {t.supplyHold.name} ×{t.supplyHold.quantity}</div>}
+              {t.supplyHold && (
+                <div>
+                  <strong>Supply Hold:</strong> {t.supplyHold.name} ×{t.supplyHold.quantity}
+                  {t.supplyHold.needsReconfirm && ' • count is old: phone the shelter to confirm'}
+                </div>
+              )}
+              {t.nightRun && <div><strong>Night run:</strong> needs two verified volunteers or a verified partner vehicle</div>}
+              {t.team && t.team.length > 0 && <div><strong>Team:</strong> {t.team.map(volunteerName).join(', ')}</div>}
+              {t.teamPosition && (
+                <div>
+                  <strong>Team position:</strong> {t.teamPosition.lat.toFixed(5)}, {t.teamPosition.lng.toFixed(5)} • {ago(t.teamPosition.at)} (from{' '}
+                  {volunteerName(t.teamPosition.by)})
+                </div>
+              )}
+              {t.food && (
+                <div>
+                  <strong>Food:</strong> {t.food.portions} {t.food.packaging === 'BULK_VESSELS' ? 'portions in bulk vessels' : 'packed meals'}
+                  {t.status === 'booked'
+                    ? ` • booked, ready at ${new Date(t.food.readyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                    : ` • pickup by ${new Date(t.food.safeUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
+                </div>
+              )}
             </div>
 
             {!['helped', 'declined', 'not_found', 'closed_by_coordinator'].includes(t.status) && (
-              <BrutalButton
-                variant="pine"
-                fullWidth
-                onClick={async () => {
-                  try {
-                    await closeCoordinatorTicket(t.ticketId, 'HANDED_TO_AUTHORITIES');
-                    onChanged();
-                    onToast(`Closed #${t.ticketId.slice(0, 8)}.`, 'success');
-                    onClose();
-                  } catch (err) {
-                    onToast(errorText(err), 'error');
-                  }
-                }}
-              >
-                Close: Handed to Authorities
+              <BrutalButton variant="primary" fullWidth onClick={() => onCancelTicket(t)}>
+                Cancel / close report…
               </BrutalButton>
             )}
 

@@ -1,7 +1,7 @@
 import type { VehicleType } from '../../lib/food.js';
 import type { SupplyItem } from '../../lib/match.js';
 import { ZONE_PRECISION } from '../../lib/geo.js';
-import { ACTIVE_STATES, TERMINAL_STATES, type TicketState } from '../../lib/states.js';
+import { ACTIVE_STATES, ON_RUN_STATES, TERMINAL_STATES, type TicketState } from '../../lib/states.js';
 import type {
   ChatSession,
   CreateResult,
@@ -151,6 +151,14 @@ export class MemoryRepo implements Repo {
     return clone(t);
   }
 
+  async setTeamPosition(ticketId: string, volunteerId: string, lat: number, lng: number, nowMs: number, minGapMs: number) {
+    const t = this.tickets.get(ticketId);
+    if (!t || !t.team?.includes(volunteerId) || !ON_RUN_STATES.includes(t.status)) return false;
+    if (t.teamPosition && t.teamPosition.at > nowMs - minGapMs) return false;
+    t.teamPosition = { lat, lng, at: nowMs, by: volunteerId };
+    return true;
+  }
+
   async listSupplyInZones(zones: string[], opts: { dispatchableAt?: number } = {}) {
     const set = new Set(zones);
     const now = opts.dispatchableAt;
@@ -158,6 +166,18 @@ export class MemoryRepo implements Repo {
       .filter((i) => set.has(i.zone))
       .filter((i) => now === undefined || (i.available > 0 && i.active !== false && (i.safeUntil === undefined || i.safeUntil > now)))
       .map(clone);
+  }
+
+  async getSupply(itemId: string) {
+    const i = this.supply.get(itemId);
+    return i && clone(i);
+  }
+
+  async setSupplyStock(itemId: string, available: number, active: boolean, nowMs: number) {
+    const i = this.supply.get(itemId);
+    if (!i) return false;
+    Object.assign(i, { available, active, lastConfirmed: nowMs });
+    return true;
   }
 
   async holdSupply(itemId: string, ticketId: string, quantity: number, expiresAt: number) {

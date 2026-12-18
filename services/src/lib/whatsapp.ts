@@ -10,7 +10,8 @@ export type Inbound =
   | { id: string; from: string; kind: 'text'; text: string }
   | { id: string; from: string; kind: 'image' | 'audio'; mediaId: string }
   | { id: string; from: string; kind: 'location'; lat: number; lng: number; pinName?: string }
-  | { id: string; from: string; kind: 'other' };
+  /** type: Meta's message type word only (e.g. unsupported, sticker), for the log; never content. */
+  | { id: string; from: string; kind: 'other'; type?: string };
 
 const WA_ID = /^\d{8,15}$/;
 const MEDIA_ID = /^[A-Za-z0-9]{1,100}$/;
@@ -38,7 +39,7 @@ export function parseWhatsAppEvent(snsMessage: string): Inbound[] {
       } else if (m.type === 'location' && isValidLatLng(Number(m.location?.latitude), Number(m.location?.longitude))) {
         const pinName = typeof m.location.name === 'string' ? clean(m.location.name, 80) : '';
         out.push({ ...base, kind: 'location', lat: Number(m.location.latitude), lng: Number(m.location.longitude), ...(pinName ? { pinName } : {}) });
-      } else out.push({ ...base, kind: 'other' });
+      } else out.push({ ...base, kind: 'other', type: String(m.type ?? '').replace(/[^a-z_]/g, '').slice(0, 20) });
     }
   }
   return out;
@@ -71,7 +72,6 @@ export function cloudApiToEvents(body: unknown, phoneNumberId: string): string[]
 /** A citizen asks about a child (or the Hindi word) by typing it: the report goes to safeguarding. */
 export const CHILD_WORDS = /\b(child|children|kid|minor|baby)\b|बच्च/i;
 export const STATUS_WORDS = /^\s*(status|स्थिति)\s*$/i;
-export const TEMPERATURE = /^\s*(-?\d{1,3}(?:\.\d)?)\s*(?:°?\s*c)?\s*$/i;
 
 export const TEXT = {
   greeting: [
@@ -83,17 +83,26 @@ export const TEXT = {
   needPhoto: 'Got the location. Now send a photo. Faces are blurred before anyone sees it.',
   received: 'Received. A coordinator team is on it. We do not share who helps or where. Type STATUS to check.',
   noReport: 'No report from this number yet. Send a photo and your location pin.',
+  howTo: 'To report someone sleeping out in the cold: send a photo and your location pin (📎 > Location). Call 112 in an emergency.',
+  // Meta's Cloud API delivers live location, stickers and the like as "unsupported", with no content.
+  unsupported: 'We could not read that. Please share your current location (📎 > Location > Send your current location), not live location, or send a normal photo.',
   slowDown: 'Too many messages. Please wait a little. In an emergency call 112.',
   voiceForDonors: 'Voice notes are for registered food donors. To report someone, send a photo and your location pin.',
+  registerDonor: (webUrl: string) => `To register as a food donor, sign up at ${webUrl}/donor`,
   donorGreeting: [
     'RaahatSetu food rescue. Send a voice note: how many portions, packed meals or bulk vessels,',
-    'what time it was cooked, the temperature, and the pickup place. Then send a photo of the packed trays with the thermometer in shot.',
+    'the pickup place, and when it is ready if that is later. Then send a photo of the packed trays (for later food, send it when packed).',
   ].join(' '),
   voiceUnclear: 'We could not understand that voice note. Please send it again, slowly, or list it in the app.',
-  voiceFailed: 'We could not process that voice note. Please try again in a minute.',
-  needTrayPhoto: 'Send a photo of the packed trays with the thermometer reading in shot.',
+  voiceFailed: 'We could not process that voice note. Please try again later.',
+  listOnWeb: (webUrl: string) => `Or list your food at ${webUrl}/donor`,
+  needVoice: 'Now send a voice note about the food.',
+  needTrayPhoto: 'Send a photo of the packed trays.',
   needPickupPin: 'Share the pickup location pin (📎 > Location).',
-  needTemperature: 'Type the food temperature in °C, for example 65.',
+  booked: (at: string, held: boolean) =>
+    `Booked for ${at}.${held ? ' Space is held at a meal point.' : ''} When the food is packed, send a photo of the trays and we will find a volunteer. Nothing is sent before that.`,
+  readySent: 'Thanks, the food is marked ready. We are finding a volunteer and a place that can serve it.',
+  bookingClosed: 'That booking has already closed. Send a new voice note to list food.',
   listed: 'Listed. We are finding a volunteer and a place that can serve it. Keep the food safe until pickup.',
   notApproved: 'Your food donor account is waiting for coordinator approval.',
 } as const;

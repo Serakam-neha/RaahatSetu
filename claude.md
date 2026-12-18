@@ -12,7 +12,7 @@ API, live updates	API Gateway (REST and WebSocket), DynamoDB Streams
 Auth	Cognito
 Abuse protection	AWS WAF on the public report API
 Images and voice	S3 with presigned uploads, KMS encryption
-AI	Bedrock (Nova, Guardrails), Rekognition, Transcribe, Translate
+AI	Bedrock (Nova, Guardrails), Rekognition, Translate; donor voice notes via Groq (exception below)
 Workflow and timers	Step Functions, EventBridge Scheduler
 Data	DynamoDB
 Rules	Verified Permissions (Cedar)
@@ -37,6 +37,7 @@ Workflow
 Privacy and safety (IMPORTANT, never trade these for speed)
 * Blur faces before anything else reads an image. Bedrock and users only ever get the blurred copy (Bedrock reads only donor voice-note transcripts now; report triage is rules over the reporter's taps). If blurring fails, stop and send the ticket to a coordinator.
 * Accepted exception (decided 2026-12-17): WhatsApp photos pass through Meta's servers before we can blur them. Nothing of ours reads them before blur.
+* Accepted exception (decided 2026-12-17): the AWS organization's SCP blocks Amazon Transcribe in this account, so donor voice notes go to Groq's hosted open Whisper (`whisper-large-v3`, free tier). The recording is sent to Groq, then deleted from S3 at once. Only donor voice notes, never photos or reports. Back to Transcribe if the SCP is lifted.
 * Delete the raw image when the ticket closes. An S3 lifecycle rule (1 day) is the backstop.
 * Never log images, exact coordinates, phone numbers or task tokens.
 * WhatsApp numbers are stored only as a keyed hash (donors' `phoneHash`, chat `senderHash`). Voice notes and transcripts are deleted as soon as they are read.
@@ -48,7 +49,8 @@ Dispatch rules (IMPORTANT, enforce server-side, cover each with a test)
 * Night (10 PM to 6 AM IST): no solo dispatch. A run needs two accepted volunteers or a verified NGO partner vehicle. This includes runs that would end after 10 PM.
 * Volunteers need coordinator approval before they see any ticket.
 * A shelter transfer closes only with the volunteer's photo AND the caretaker confirming a 4-digit OTP or QR code. Codes are server-generated, single-use, expiring, stored hashed, with limited attempts.
-* Food listings declare packed or bulk_vessels, cooked time and temperature proof. No dispatch without a photo of the packed trays.
+* Food listings declare packed or bulk_vessels (no cooked time or temperature, decided 2026-12-17: the volunteer judges the food at pickup). Ready food not matched to a volunteer within the pickup window (placeholder 3 h) is not dispatched; the cutoff is checked at the food check and at matching, not at actual pickup. No dispatch without a photo of the packed trays.
+* A booking ("ready at", 15 min to 24 h ahead) dispatches nothing until the donor marks it ready with the tray photo; the window starts then. Unmarked bookings close by timer (BOOKING_EXPIRED) and their photo is deleted.
 * Unclaimed reports lose one confidence level at 15 minutes and go stale at 30 unless confirmed. Stale tickets are not dispatched. A confirmation resets the clock.
 * Supply holds expire and release if the team drops out.
 * Reporters see only Received, Assigned, Resolved. No map, pin, volunteer identity or outcome detail, in the UI or the API response.
@@ -72,13 +74,16 @@ Gotchas
 * Escalating a safeguarding ticket is always P0, decided inside `escalate()`, never by the caller.
 * Seed supply is written only on stack create. A changed seed on a live stack needs `npx tsx services/src/local/reseedSupply.ts <SupplyTable>` (same item ids overwrite; it resets [FAKE] stock).
 * `cdk deploy` alone leaves Amplify's placeholder page. Build web/ against the outputs and upload it (the web step of scripts/cloudshell-deploy.sh).
-* Never paste a Meta access token into chat, code or CDK context. It goes only into the Secrets Manager secret, typed by a person.
+* Never paste a Meta access token or Groq API key into chat, code or CDK context. Each goes only into its Secrets Manager secret, typed by a person. Send the Groq key only to api.groq.com.
 * Cloud API webhook: check X-Hub-Signature-256 on the raw body before parsing. Send the token only to Meta hosts.
 * WhatsApp free-form replies work only within 24 hours of the user's last message. A later update (Assigned, Resolved) needs a Meta-approved template.
 * Citizen-page text goes through `useT()` (web/src/lib/i18n.tsx). A server status message needs a Hindi entry with the exact English key; a test checks every one.
 * Nova and other services may differ by region. Keep region and model ID in config.
-* Cedar: compute values such as hoursSinceCooked in code and pass them as context.
+* Cedar: compute time values (such as hoursSinceConfirmed) in code and pass them as context.
 * API views must strip rawImageKey, taskToken and handoff hashes. The coordinator view once leaked rawImageKey.
+* A Lambda that calls a shared use case (rankForTicket, holds, timers) needs that use case's IAM and env too. In-memory tests never catch it: pin each grant in infra/test/stack.test.ts.
+* Night runs show only to verified volunteers; a live test that dispatches at night must verify its volunteers.
+* MapLibre: add sources and layers only after that map instance's style has loaded (a new instance resets it); a map error must never take down the page.
 * Vitest pulls its own Vite version: keep web/vite.config.ts out of web's tsc include.
 * Events sort key is the ticket version (vNNNNNNNNNN), not the timestamp: same-millisecond changes listed out of order. The in-memory repo hides this, so test against DynamoDB Local.
 * Filter a queue (P0, a shelter) in the query, before any cap. Filtering a capped list let newer P2 tickets hide a P0.

@@ -1,7 +1,7 @@
-import { DEFAULT_FOOD_LIMITS } from '../../lib/food.js';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import type { Deps, Messenger, Timers, Transcriber, Workflow } from '../../core/ports.js';
-import { BedrockListingModel, SocialMessenger, TranscribeTranscriber } from './whatsapp.js';
+import { BedrockListingModel, SocialMessenger } from './whatsapp.js';
+import { GroqTranscriber, groqApiKey } from './groq.js';
 import { CloudApiMessenger, cloudApiSecret } from './whatsappCloud.js';
 import { LogNotifier, RekognitionDetector, S3ImageStore, SfnWorkflow } from './services.js';
 import { AvpSupplyPolicy } from './avpPolicy.js';
@@ -61,7 +61,7 @@ export function awsDeps(): Promise<Deps> {
       detector: new RekognitionDetector(),
       workflow: env('STATE_MACHINE_ARN') ? new SfnWorkflow(env('STATE_MACHINE_ARN')) : noWorkflow,
       notifier: new LogNotifier({ P0: env('P0_TOPIC_ARN') || undefined, P2: env('P2_TOPIC_ARN') || undefined }),
-      // Only the match function gets POLICY_STORE_ID (and IAM for it); elsewhere a call fails loudly.
+      // Only functions that rank supply (match, donor, WhatsApp) get POLICY_STORE_ID and IAM; elsewhere a call fails loudly.
       policy: new AvpSupplyPolicy(env('POLICY_STORE_ID')),
       routes: new LocationRouteRanker(),
       timers: env('TIMER_GROUP') ? new SchedulerTimers(env('TIMER_GROUP'), env('TIMER_TARGET_ARN'), env('TIMER_ROLE_ARN')) : noTimers,
@@ -71,7 +71,7 @@ export function awsDeps(): Promise<Deps> {
         : env('WA_PHONE_NUMBER_ID')
           ? new SocialMessenger(env('WA_PHONE_NUMBER_ID'), env('BUCKET'))
           : noMessenger,
-      transcriber: env('KMS_KEY_ARN') ? new TranscribeTranscriber(env('BUCKET'), images, env('KMS_KEY_ARN')) : noTranscriber,
+      transcriber: env('GROQ_SECRET_ARN') ? new GroqTranscriber(groqApiKey(env('GROQ_SECRET_ARN')), images) : noTranscriber,
       listingModel: new BedrockListingModel(env('BEDROCK_MODEL_ID'), guardrail),
       clock: { now: () => Date.now() },
       config: {
@@ -79,12 +79,7 @@ export function awsDeps(): Promise<Deps> {
         handoffCodeDigits: Number(env('HANDOFF_CODE_DIGITS') || 6),
         maxUploadBytes: 2 * 1024 * 1024,
         acceptWaitMs: Number(env('ACCEPT_WAIT_MS') || 15 * 60_000),
-        // PLACEHOLDER limits from cdk.json context (foodMaxMinutes, foodHotMinC, foodColdMaxC).
-        food: {
-          maxMinutesSinceCooked: Number(env('FOOD_MAX_MINUTES') || DEFAULT_FOOD_LIMITS.maxMinutesSinceCooked),
-          hotMinC: Number(env('FOOD_HOT_MIN_C') || DEFAULT_FOOD_LIMITS.hotMinC),
-          coldMaxC: Number(env('FOOD_COLD_MAX_C') || DEFAULT_FOOD_LIMITS.coldMaxC),
-        },
+        webUrl: env('WEB_URL'),
       },
     };
   })();

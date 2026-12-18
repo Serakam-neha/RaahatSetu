@@ -94,8 +94,7 @@ describe('Cedar policies (services/policies)', () => {
       const food = {
         packaging: rnd() < 0.5 ? ('BULK_VESSELS' as const) : ('INDIVIDUAL_PACKS' as const),
         portions,
-        cookedAt: NOW - Math.floor(rnd() * 300) * 60_000 - Math.floor(rnd() * 60_000),
-        maxMinutesSinceCooked: 240,
+        safeUntil: NOW + 60_000, // the pickup window is code-only (checked before Cedar), so keep it open here
       };
       const kind = rnd();
       const it3 = item({
@@ -119,7 +118,7 @@ describe('Cedar policies (services/policies)', () => {
 
   it('pass computed values (metres, minutes left, hours since confirmed), never coordinates', () => {
     const r = allocateRequest(ticket(), cand(item({ safeUntil: NOW + 90 * 60_000, lastConfirmed: NOW - 7 * 3_600_000 }), 3.2567), NOW);
-    expect(r.context).toEqual({ distanceMeters: 3257, quantityNeeded: 2, secondsUntilUnsafe: 5400, hoursSinceConfirmed: 7, minutesSinceCooked: 0, maxFoodMinutes: 1e9 });
+    expect(r.context).toEqual({ distanceMeters: 3257, quantityNeeded: 2, secondsUntilUnsafe: 5400, hoursSinceConfirmed: 7 });
     expect(JSON.stringify(r)).not.toContain('23.3502');
   });
 });
@@ -213,5 +212,15 @@ describe('ranking by travel time', () => {
     expect(input.Destinations![0]).toEqual({ Position: [85.3106, 23.3502] });
     expect(input).toMatchObject({ RoutingBoundary: { Unbounded: true }, TravelMode: 'Car', DepartNow: true });
     geo.restore();
+  });
+});
+
+describe('eligibility: the pickup window, in code before Cedar', () => {
+  it('a meal point is eligible only while the food is inside its pickup window', () => {
+    const meals = item({ itemId: 'm', type: 'meal_point', available: 50, servesBulk: true });
+    const ctx = (safeUntil: number) => ({ lat: 0, lng: 0, headcount: 10, distanceKm: 2, nowMs: NOW, food: { packaging: 'INDIVIDUAL_PACKS' as const, portions: 10, safeUntil } });
+    expect(isEligible(meals, ctx(NOW + 1))).toBe(true);
+    expect(isEligible(meals, ctx(NOW))).toBe(false); // the window closes at safeUntil exactly
+    expect(isEligible(meals, ctx(NOW - 1))).toBe(false);
   });
 });

@@ -4,6 +4,8 @@
  * because nothing is assigned until the night rule is satisfied.
  */
 export const TICKET_STATES = [
+  /** A donor's food booked for later: on the coordinator map, never dispatched until marked ready. */
+  'booked',
   'received',
   'triaged',
   'matching',
@@ -20,6 +22,9 @@ export const TICKET_STATES = [
 ] as const;
 
 export type TicketState = (typeof TICKET_STATES)[number];
+
+/** A team is on its way or at the handoff. */
+export const ON_RUN_STATES: TicketState[] = ['assigned', 'en_route', 'awaiting_handoff'];
 
 export const TERMINAL_STATES: ReadonlySet<TicketState> = new Set([
   'helped',
@@ -43,6 +48,7 @@ export const ACTIVE_STATES: ReadonlySet<TicketState> = new Set([
 export type ReporterState = 'Received' | 'Assigned' | 'Resolved';
 
 const REPORTER_MAP: Record<TicketState, ReporterState> = {
+  booked: 'Received',
   received: 'Received',
   triaged: 'Received',
   matching: 'Received',

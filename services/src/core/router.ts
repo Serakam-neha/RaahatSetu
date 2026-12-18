@@ -2,8 +2,9 @@ import type { Principal } from './auth.js';
 import * as C from './coordinator.js';
 import { HttpError } from './errors.js';
 import type { Deps } from './ports.js';
-import { getStatus, requestUpload, submitReport } from './report.js';
+import { cancelReport, getStatus, requestUpload, submitReport } from './report.js';
 import * as F from './food.js';
+import * as S from './supply.js';
 import * as V from './volunteer.js';
 
 export interface ApiRequest {
@@ -49,12 +50,14 @@ export const ROUTES: Route[] = [
     pattern: new RegExp(`^/reports/${ID}/status$`),
     handler: (d, r, [id]) => getStatus(d, id!, r.headers['x-status-token']),
   },
+  { group: 'public', method: 'POST', pattern: new RegExp(`^/reports/${ID}/cancel$`), handler: (d, r, [id]) => cancelReport(d, id!, r.headers['x-status-token']) },
 
   { group: 'donor', method: 'POST', pattern: /^\/donor\/register$/, handler: (d, r) => F.registerDonor(d, r.principal, r.body) },
   { group: 'donor', method: 'GET', pattern: /^\/donor\/me$/, handler: (d, r) => F.getDonorMe(d, r.principal) },
   { group: 'donor', method: 'POST', pattern: /^\/donor\/listings\/upload$/, handler: (d, r) => F.requestListingUpload(d, r.principal, r.body) },
   { group: 'donor', method: 'POST', pattern: /^\/donor\/listings$/, handler: (d, r) => F.createListing(d, r.principal, r.body) },
   { group: 'donor', method: 'GET', pattern: /^\/donor\/listings$/, handler: (d, r) => F.listDonorListings(d, r.principal) },
+  { group: 'donor', method: 'POST', pattern: new RegExp(`^/donor/listings/${ID}/ready$`), handler: (d, r, [id]) => F.markReady(d, r.principal, id!) },
   { group: 'volunteer', method: 'POST', pattern: /^\/volunteer\/register$/, handler: (d, r) => V.registerVolunteer(d, r.principal) },
   { group: 'volunteer', method: 'GET', pattern: /^\/volunteer\/me$/, handler: (d, r) => V.getMe(d, r.principal) },
   { group: 'volunteer', method: 'POST', pattern: /^\/volunteer\/buddy\/invite$/, handler: (d, r) => V.buddyInvite(d, r.principal) },
@@ -65,10 +68,13 @@ export const ROUTES: Route[] = [
   { group: 'volunteer', method: 'POST', pattern: new RegExp(`^/volunteer/tickets/${ID}/accept$`), handler: (d, r, [id]) => V.acceptTicket(d, r.principal, id!) },
   { group: 'volunteer', method: 'POST', pattern: new RegExp(`^/volunteer/tickets/${ID}/withdraw$`), handler: (d, r, [id]) => V.withdrawFromTicket(d, r.principal, id!) },
   { group: 'volunteer', method: 'POST', pattern: new RegExp(`^/volunteer/tickets/${ID}/progress$`), handler: (d, r, [id]) => V.progressTicket(d, r.principal, id!, r.body) },
+  { group: 'volunteer', method: 'POST', pattern: new RegExp(`^/volunteer/tickets/${ID}/position$`), handler: (d, r, [id]) => V.reportPosition(d, r.principal, id!, r.body) },
   { group: 'volunteer', method: 'POST', pattern: new RegExp(`^/volunteer/tickets/${ID}/dropoff-upload$`), handler: (d, r, [id]) => V.requestDropoffUpload(d, r.principal, id!) },
   { group: 'volunteer', method: 'POST', pattern: new RegExp(`^/volunteer/tickets/${ID}/close$`), handler: (d, r, [id]) => V.closeByVolunteer(d, r.principal, id!, r.body) },
 
   { group: 'caretaker', method: 'GET', pattern: /^\/caretaker\/incoming$/, handler: (d, r) => V.caretakerIncoming(d, r.principal) },
+  { group: 'caretaker', method: 'GET', pattern: /^\/caretaker\/stock$/, handler: (d, r) => S.caretakerStock(d, r.principal) },
+  { group: 'caretaker', method: 'POST', pattern: /^\/caretaker\/stock$/, handler: (d, r) => S.caretakerSetStock(d, r.principal, r.body) },
   { group: 'caretaker', method: 'POST', pattern: new RegExp(`^/caretaker/tickets/${ID}/code$`), handler: (d, r, [id]) => V.caretakerIssueCode(d, r.principal, id!) },
 
   { group: 'coordinator', method: 'GET', pattern: /^\/coordinator\/tickets$/, handler: (d, r) => C.coordinatorList(d, r.principal, r.query?.bbox) },
@@ -79,6 +85,7 @@ export const ROUTES: Route[] = [
   { group: 'coordinator', method: 'GET', pattern: /^\/coordinator\/volunteers$/, handler: (d, r) => C.coordinatorVolunteers(d, r.principal) },
   { group: 'coordinator', method: 'POST', pattern: new RegExp(`^/coordinator/volunteers/${VOL_ID}/approve$`), handler: (d, r, [id]) => C.coordinatorApprove(d, r.principal, id!, r.body) },
   { group: 'coordinator', method: 'GET', pattern: /^\/coordinator\/supply$/, handler: (d, r) => C.coordinatorSupply(d, r.principal, r.query?.bbox) },
+  { group: 'coordinator', method: 'POST', pattern: new RegExp(`^/coordinator/supply/${VOL_ID}/stock$`), handler: (d, r, [id]) => S.coordinatorSetStock(d, r.principal, id!, r.body) },
 ];
 
 export async function route(deps: Deps, req: ApiRequest, groups?: RouteGroup[]): Promise<ApiResponse> {
