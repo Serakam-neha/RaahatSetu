@@ -1,6 +1,6 @@
 # Winter Relief Dispatch
 
-Report → triage → dedupe → match → dispatch → verify, for people sleeping out in a cold wave. Hackathon build. **All shelters, volunteers and supplies are fake seed data.** See `Source-of-Truth.md` (spec) and `architecture.md` (what's built and why).
+Report → triage → dedupe → match → dispatch → verify, for people sleeping out in a cold wave. Hackathon build. **All shelters, volunteers and supplies are fake seed data.**
 
 Taken from Aashray v3: the reporter answers a few taps (people count, no cover, wet clothes, elderly, not responding) and fixed rules set urgency, with no AI reading the report photo. The citizen pages have an English/हिन्दी switch. Donors see proof of delivery: the time the meal point confirmed it with its one-time code, and nothing about where.
 
@@ -126,7 +126,7 @@ cd infra && npx cdk destroy
 
 ## Built in Tier 2
 
-Cedar supply rules in Verified Permissions, Amazon Location road-time ranking, wave dispatch (closest 5, then the next 10 after 90 s), buddy teams, separate P0/P2 coordinator alerts (SNS email), bed slot sharding for large shelters, and the 20-minute no-movement timer. See `architecture.md`.
+Cedar supply rules in Verified Permissions, Amazon Location road-time ranking, wave dispatch (closest 5, then the next 10 after 90 s), buddy teams, separate P0/P2 coordinator alerts (SNS email), bed slot sharding for large shelters, and the 20-minute no-movement timer.
 
 Optional: `npx cdk deploy -c alertEmail=you@example.org` subscribes an address to both alert topics (confirm by email).
 

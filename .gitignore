@@ -12,3 +12,11 @@ web-dist.zip
 web/.env.production.local
 .claude/settings.local.json
 dynamodb-local-metadata.json
+
+# Internal notes, kept local only
+AGENTS.md
+Source-of-Truth.md
+TEST-REPORT.md
+YOUR-TODO.md
+architecture.md
+claude.md
