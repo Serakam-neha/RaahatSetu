@@ -17,7 +17,7 @@ import {
 import { cancelReport, errorText, getReportStatus, type ReportStatusView } from '../lib/api';
 import { findDemoDonation } from '../lib/donations';
 import { useI18n } from '../lib/i18n';
-import { findMyReport, flushQueue, isPending } from '../lib/reports';
+import { findMyReport, flushQueue, isPending, markCancelled } from '../lib/reports';
 import { usePoll } from '../lib/usePoll';
 
 const STEPS: ReportStatusView['state'][] = ['Received', 'Assigned', 'Resolved'];
@@ -67,6 +67,7 @@ export default function Status() {
     setCancelling(true);
     try {
       await cancelReport(reportId, mine.statusToken);
+      markCancelled(reportId);
       setToast(t('Report cancelled. Thank you for letting us know.'));
       await poll.refresh();
     } catch (e) {
@@ -254,7 +255,7 @@ export default function Status() {
               <p className="nb-muted" style={{ margin: '8px 0 0', fontWeight: 600 }}>
                 {isDemo
                   ? t('Donations are not collected yet. This page only shows how it will look.')
-                  : t(poll.data?.message ?? 'You will not see who is helping or where. That keeps everyone safe.')}
+                  : t('You will not see who is helping or where. That keeps everyone safe.')}
               </p>
             </BrutalCard>
 
@@ -279,17 +280,21 @@ export default function Status() {
             )}
 
             {/* SHARE MY IMPACT Button */}
-            <BrutalButton variant="primary" fullWidth onClick={() => void shareImpact()} style={{ fontSize: 15 }}>
-              {t('SHARE MY IMPACT')}
-            </BrutalButton>
+            {!mine?.cancelled && (
+              <BrutalButton variant="primary" fullWidth onClick={() => void shareImpact()} style={{ fontSize: 15 }}>
+                {t('SHARE MY IMPACT')}
+              </BrutalButton>
+            )}
 
             {/* Dashed Impact Summary Box */}
-            <BrutalCard variant="dashed" style={{ padding: '12px 14px', display: 'flex', alignItems: 'center', gap: 10, background: 'rgba(247, 243, 233, 0.94)' }}>
-              <HeartIcon size={18} style={{ flexShrink: 0, color: '#0D0D0D' }} />
-              <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: '#524C44' }}>
-                {isDemo ? t('Donations are not collected yet. This page only shows how it will look.') : t(summaryMessage)}
-              </p>
-            </BrutalCard>
+            {!isDemo && (
+              <BrutalCard variant="dashed" style={{ padding: '12px 14px', display: 'flex', alignItems: 'center', gap: 10, background: 'rgba(247, 243, 233, 0.94)' }}>
+                <HeartIcon size={18} style={{ flexShrink: 0, color: '#0D0D0D' }} />
+                <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: '#524C44' }}>
+                  {t(summaryMessage)}
+                </p>
+              </BrutalCard>
+            )}
           </>
         )}
       </main>
