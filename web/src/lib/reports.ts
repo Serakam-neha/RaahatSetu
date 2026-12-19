@@ -34,6 +34,8 @@ export interface MyReport {
   reportId: string;
   statusToken: string;
   createdAt: number;
+  /** Kept on this phone only: the API says just Resolved, never how a report closed. */
+  cancelled?: boolean;
 }
 
 export function myReports(): MyReport[] {
@@ -46,6 +48,10 @@ export function myReports(): MyReport[] {
 
 export function findMyReport(reportId: string) {
   return myReports().find((r) => r.reportId === reportId);
+}
+
+export function markCancelled(reportId: string) {
+  localStorage.setItem(MINE, JSON.stringify(myReports().map((r) => (r.reportId === reportId ? { ...r, cancelled: true } : r))));
 }
 
 export async function queueReport(r: Omit<PendingReport, 'reportId' | 'statusToken'> & { reportId: string }) {

@@ -134,6 +134,14 @@ describe('my reports (this phone only)', () => {
     expect(R.findMyReport('r0')).toBeUndefined();
   });
 
+  it('marks only the cancelled report', async () => {
+    await R.queueReport(sample('a'));
+    await R.queueReport(sample('b'));
+    R.markCancelled('a');
+    expect(R.findMyReport('a')).toMatchObject({ cancelled: true, statusToken: expect.any(String) });
+    expect(R.findMyReport('b')?.cancelled).toBeUndefined();
+  });
+
   it('survives corrupted local storage', () => {
     ls.set('wrd.myReports', '{not json');
     expect(R.myReports()).toEqual([]);
