@@ -1,5 +1,5 @@
 :root {
-  /* Ashray Neo-Brutalist Design Tokens */
+  /* Aashray Neo-Brutalist Design Tokens */
   --bg-terracotta: #C24833;
   --bg-terracotta-dark: #A63A27;
   --surface-cream: #EDDBBB;
@@ -1032,4 +1032,15 @@ td {
   float: right;
   margin: 0.4rem 0 0;
   min-height: 44px;
+}
+
+
+/* Phones set to "reduce motion": no pulsing, no button slide. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
